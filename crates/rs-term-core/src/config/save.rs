@@ -84,7 +84,7 @@ fn apply_values(text: &str, values: &SavedValues) -> Result<String, String> {
     set_all(
         &mut doc,
         "encoding",
-        [("session", Value::from(values.encoding.token()))],
+        [("session", Value::from(encoding_token(values.encoding)))],
     )?;
     set_all(
         &mut doc,
@@ -177,6 +177,15 @@ fn flow_token(flow: Flow) -> &'static str {
         Flow::None => "none",
         Flow::XonXoff => "xonxoff",
         Flow::RtsCts => "rtscts",
+    }
+}
+
+/// The spelling `settings.toml` documents (the dialog's short name is
+/// `SessionEncoding::token`).
+fn encoding_token(encoding: SessionEncoding) -> &'static str {
+    match encoding {
+        SessionEncoding::ShiftJis => "shift_jis",
+        SessionEncoding::Utf8 => "utf-8",
     }
 }
 
@@ -278,6 +287,29 @@ mod tests {
         assert_eq!(settings.encoding, v.encoding);
         assert_eq!(settings.newline, v.newline);
         assert!(settings.terminal.local_echo);
+    }
+
+    #[test]
+    fn the_encoding_is_written_with_the_documented_spellings() {
+        let dir = temp_dir("encoding");
+        let path = dir.join("settings.toml");
+        for (encoding, spelling) in [
+            (SessionEncoding::ShiftJis, "shift_jis"),
+            (SessionEncoding::Utf8, "utf-8"),
+        ] {
+            let saved = SavedValues {
+                encoding,
+                ..values()
+            };
+            save_settings_values(&path, &saved).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&format!("session = \"{spelling}\"")),
+                "{text}"
+            );
+            assert_eq!(load_settings_file(&path).unwrap().encoding, encoding);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

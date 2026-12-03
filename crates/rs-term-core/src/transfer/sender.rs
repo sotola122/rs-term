@@ -55,6 +55,13 @@ pub(super) struct Sender {
     payload: u64,
     retries: u32,
     deadline: Instant,
+    /// The block (or EOT) the receiver was handed is not acknowledged yet.
+    /// One ACK answers one block and closes this until the next block has
+    /// gone out, so a late duplicate ACK (after a retransmission) cannot
+    /// acknowledge a block the receiver never answered.
+    ack_open: bool,
+    /// A block is in `out` and not yet taken; `take_output` opens `ack_open`.
+    block_queued: bool,
     cans: CanCounter,
     out: Vec<u8>,
     status: TransferStatus,
@@ -83,6 +90,8 @@ impl Sender {
             payload: 0,
             retries: 0,
             deadline: now + HANDSHAKE_TIMEOUT,
+            ack_open: false,
+            block_queued: false,
             cans: CanCounter::default(),
             out: Vec::new(),
             status: TransferStatus::Running,
@@ -116,6 +125,12 @@ impl Sender {
         if self.cans.push(byte) {
             self.fail("Cancelled by the receiver", false);
             return;
+        }
+        if byte == ACK {
+            if !self.ack_open {
+                return;
+            }
+            self.ack_open = false;
         }
         match (byte, self.state) {
             (CRC_REQUEST, State::Start) => {
@@ -172,6 +187,7 @@ impl Sender {
     fn send_block(&mut self, data: Vec<u8>, state: State, now: Instant) {
         self.packet = encode(self.number, &data, self.crc);
         self.out.extend_from_slice(&self.packet);
+        self.block_queued = true;
         self.state = state;
         self.deadline = now + BLOCK_TIMEOUT;
     }
@@ -206,6 +222,7 @@ impl Sender {
     fn send_eot(&mut self, now: Instant) {
         self.packet = vec![EOT];
         self.out.push(EOT);
+        self.block_queued = true;
         self.state = State::Eot;
         self.deadline = now + BLOCK_TIMEOUT;
     }
@@ -263,13 +280,16 @@ impl Sender {
 }
 
 impl Transfer for Sender {
-    fn feed(&mut self, bytes: &[u8], now: Instant) {
+    fn feed(&mut self, bytes: &[u8], now: Instant) -> usize {
+        let mut used = 0;
         for &byte in bytes {
             if self.finished() {
                 break;
             }
             self.on_byte(byte, now);
+            used += 1;
         }
+        used
     }
 
     fn poll(&mut self, now: Instant) -> TransferStatus {
@@ -280,6 +300,9 @@ impl Transfer for Sender {
     }
 
     fn take_output(&mut self) -> Vec<u8> {
+        if std::mem::take(&mut self.block_queued) {
+            self.ack_open = true;
+        }
         std::mem::take(&mut self.out)
     }
 

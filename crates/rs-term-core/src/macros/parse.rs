@@ -365,11 +365,26 @@ fn condition(tokens: &[Tok]) -> Result<Cond, String> {
     })
 }
 
+/// Deepest nesting of parentheses and unary minus in one expression.
+const MAX_EXPR_DEPTH: usize = 64;
+/// Most tokens in one expression. The tree it becomes is no deeper than this,
+/// so evaluating and dropping it stay within the stack.
+const MAX_EXPR_TOKENS: usize = 512;
+
 fn expression(tokens: &[Tok]) -> Result<Expr, String> {
     if tokens.is_empty() {
         return Err("a value is missing".into());
     }
-    let mut parser = ExprParser { tokens, at: 0 };
+    if tokens.len() > MAX_EXPR_TOKENS {
+        return Err(format!(
+            "a value is too long (more than {MAX_EXPR_TOKENS} tokens)"
+        ));
+    }
+    let mut parser = ExprParser {
+        tokens,
+        at: 0,
+        depth: 0,
+    };
     let expr = parser.sum()?;
     match tokens.get(parser.at) {
         None => Ok(expr),
@@ -380,6 +395,7 @@ fn expression(tokens: &[Tok]) -> Result<Expr, String> {
 struct ExprParser<'a> {
     tokens: &'a [Tok],
     at: usize,
+    depth: usize,
 }
 
 impl ExprParser<'_> {
@@ -419,17 +435,34 @@ impl ExprParser<'_> {
         match token {
             Some(Token::Int(value) | Token::Char(value)) => Ok(Expr::Lit(value)),
             Some(Token::Word(name)) => Ok(Expr::Var(name)),
-            Some(Token::Minus) => Ok(Expr::Neg(Box::new(self.factor()?))),
+            Some(Token::Minus) => {
+                self.descend()?;
+                let inner = self.factor()?;
+                self.depth -= 1;
+                Ok(Expr::Neg(Box::new(inner)))
+            }
             Some(Token::Open) => {
+                self.descend()?;
                 let inner = self.sum()?;
                 if self.peek() != Some(&Token::Close) {
                     return Err("')' is missing".into());
                 }
                 self.at += 1;
+                self.depth -= 1;
                 Ok(inner)
             }
             _ => Err("expected a number or a variable".into()),
         }
+    }
+
+    fn descend(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(format!(
+                "a value is nested too deeply (more than {MAX_EXPR_DEPTH} levels)"
+            ));
+        }
+        self.depth += 1;
+        Ok(())
     }
 }
 

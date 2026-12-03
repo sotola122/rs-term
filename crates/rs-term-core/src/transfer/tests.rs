@@ -710,3 +710,98 @@ fn jobs_that_cannot_start_say_why() {
     assert_eq!(fs::read(&src).unwrap(), b"abc", "an existing file is kept");
     assert!(error(start(Protocol::Ymodem, recv_job(&missing), now)).contains("not a directory"));
 }
+
+#[test]
+fn a_peer_time_the_platform_cannot_hold_is_skipped() {
+    let dir = TempDir::new();
+    let out = dir.subdir("in");
+    let now = Instant::now();
+    let mut receiver = start(Protocol::Ymodem, recv_job(&out), now).unwrap();
+    receiver.take_output();
+    receiver.feed(&encode(0, &ymodem::header("a.bin", 3, u64::MAX), true), now);
+    assert_eq!(receiver.take_output(), [ACK, CRC_REQUEST]);
+    let mut data = b"abc".to_vec();
+    data.resize(SHORT_BLOCK, SUB);
+    receiver.feed(&encode(1, &data, true), now);
+    receiver.feed(&[EOT, EOT], now);
+    receiver.feed(&encode(0, &[0; SHORT_BLOCK], true), now);
+    assert!(matches!(receiver.poll(now), TransferStatus::Done(_)));
+    assert_eq!(fs::read(out.join("a.bin")).unwrap(), b"abc");
+}
+
+#[test]
+fn a_late_duplicate_ack_does_not_skip_a_block() {
+    let dir = TempDir::new();
+    let data = pattern(300);
+    let src = dir.file("src.bin", &data);
+    for split in [false, true] {
+        let dst = dir.path(&format!("dst{split}.bin"));
+        let t0 = Instant::now();
+        let mut sender = start(Protocol::Xmodem, send_job(&[&src]), t0).unwrap();
+        let mut receiver = start(Protocol::Xmodem, recv_job(&dst), t0).unwrap();
+        assert_eq!(receiver.take_output(), [CRC_REQUEST]);
+        sender.feed(&[CRC_REQUEST], t0);
+        let first = sender.take_output();
+        // No answer in time: the block goes out again, and the receiver
+        // acknowledges the block and its repeat.
+        let later = t0 + Duration::from_secs(10);
+        sender.poll(later);
+        let repeat = sender.take_output();
+        assert_eq!(repeat, first);
+        receiver.feed(&first, later);
+        receiver.feed(&repeat, later);
+        assert_eq!(receiver.take_output(), [ACK, ACK]);
+        if split {
+            assert_eq!(sender.feed(&[ACK], later), 1);
+            assert_eq!(sender.feed(&[ACK], later), 1);
+        } else {
+            assert_eq!(sender.feed(&[ACK, ACK], later), 2);
+        }
+        let second = sender.take_output();
+        assert_eq!(second.len(), 133, "one block, not two (split: {split})");
+        assert_eq!(second[1], 2, "block 2 follows block 1");
+        receiver.feed(&second, later);
+        let mut link = Pair::new(sender, receiver, later);
+        // The receiver's ACK for block 2 is still in its output.
+        let (sent, received) = link.drive(pass);
+        assert!(matches!(sent, TransferStatus::Done(_)), "{sent:?}");
+        assert!(matches!(received, TransferStatus::Done(_)), "{received:?}");
+        assert_eq!(fs::read(&dst).unwrap(), data);
+    }
+}
+
+#[test]
+fn bytes_after_the_final_frame_are_left_to_the_terminal() {
+    let dir = TempDir::new();
+    let now = Instant::now();
+
+    // XMODEM receiver: the second EOT ends the file.
+    let dst = dir.path("x.bin");
+    let mut receiver = start(Protocol::Xmodem, recv_job(&dst), now).unwrap();
+    receiver.take_output();
+    receiver.feed(&encode(1, &[b'x'; SHORT_BLOCK], true), now);
+    assert_eq!(receiver.feed(&[EOT], now), 1);
+    assert_eq!(receiver.feed(&[EOT, b'o', b'k'], now), 1);
+    assert!(matches!(receiver.poll(now), TransferStatus::Done(_)));
+    assert_eq!(receiver.feed(b"ok", now), 0);
+
+    // YMODEM receiver: the empty header ends the batch.
+    let out = dir.subdir("in");
+    let mut receiver = start(Protocol::Ymodem, recv_job(&out), now).unwrap();
+    receiver.take_output();
+    let closing = encode(0, &[0; SHORT_BLOCK], true);
+    let mut bytes = closing.clone();
+    bytes.extend_from_slice(b"login:");
+    assert_eq!(receiver.feed(&bytes, now), closing.len());
+    assert!(matches!(receiver.poll(now), TransferStatus::Done(_)));
+
+    // Sender: the ACK of the EOT ends the file.
+    let src = dir.file("src.bin", &pattern(10));
+    let mut sender = start(Protocol::Xmodem, send_job(&[&src]), now).unwrap();
+    sender.feed(&[CRC_REQUEST], now);
+    sender.take_output();
+    sender.feed(&[ACK], now);
+    assert_eq!(sender.take_output(), [EOT]);
+    assert_eq!(sender.feed(&[ACK, b'l', b'o'], now), 1);
+    assert!(matches!(sender.poll(now), TransferStatus::Done(_)));
+}

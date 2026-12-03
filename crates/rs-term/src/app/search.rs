@@ -22,6 +22,9 @@ pub(super) struct Search {
     query: Option<String>,
     /// The last query, offered again by the prompt.
     last: String,
+    /// The prompt's text is the offered last query, still unedited: the
+    /// first key typed replaces it, Enter alone reuses it.
+    pub(super) prefilled: bool,
     refreshed: Option<Instant>,
 }
 
@@ -38,6 +41,7 @@ impl App {
     /// Prefix `/`.
     pub(super) fn search_command(&mut self) {
         self.open_text(Modal::Search, self.search.last.clone());
+        self.search.prefilled = !self.input.is_empty();
     }
 
     /// Enter in the prompt. An invalid pattern keeps the prompt open.
@@ -291,6 +295,99 @@ mod tests {
         search_for(&mut app, "needle");
         app.search_command();
         assert_eq!(app.input, "needle");
+    }
+
+    fn ctrl(app: &mut App, ch: char) {
+        app.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+    }
+
+    #[test]
+    fn typing_replaces_the_offered_query_but_only_the_first_key_does() {
+        let mut app = app();
+        with_history(&mut app);
+        search_for(&mut app, "needle");
+        app.search_command();
+        assert_eq!(app.input, "needle");
+        type_text(&mut app, "ha");
+        assert_eq!(app.input, "ha");
+        type_text(&mut app, "y");
+        assert_eq!(app.input, "hay");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(message(&app), "Search: hay (90/90)");
+    }
+
+    #[test]
+    fn enter_alone_reuses_the_offered_query() {
+        let mut app = app();
+        with_history(&mut app);
+        search_for(&mut app, "needle");
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.search_text().is_none());
+        app.search_command();
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(app.search_text().unwrap(), "Search: needle (10/10)");
+    }
+
+    #[test]
+    fn editing_keys_and_paste_also_replace_the_offered_query() {
+        let edits: [fn(&mut App); 3] = [
+            |app| app.on_key(key(KeyCode::Backspace)),
+            |app| ctrl(app, 'u'),
+            |app| ctrl(app, 'w'),
+        ];
+        for edit in edits {
+            let mut app = app();
+            with_history(&mut app);
+            search_for(&mut app, "needle");
+            app.search_command();
+            edit(&mut app);
+            assert_eq!(app.input, "");
+            type_text(&mut app, "ab");
+            assert_eq!(app.input, "ab");
+        }
+        let mut app = app();
+        with_history(&mut app);
+        search_for(&mut app, "needle");
+        app.search_command();
+        app.on_paste("hay\r\n".into());
+        assert_eq!(app.input, "hay");
+    }
+
+    #[test]
+    fn ctrl_u_clears_and_ctrl_w_deletes_the_word_before_the_end() {
+        let mut app = app();
+        app.open_text(Modal::LogPath, String::new());
+        type_text(&mut app, "/tmp/my log.txt  ");
+        ctrl(&mut app, 'w');
+        assert_eq!(app.input, "/tmp/my ");
+        ctrl(&mut app, 'w');
+        assert_eq!(app.input, "");
+        ctrl(&mut app, 'w');
+        assert_eq!(app.input, "");
+        type_text(&mut app, "abc def");
+        ctrl(&mut app, 'u');
+        assert_eq!(app.input, "");
+        assert_eq!(app.modal, Some(Modal::LogPath));
+        // Other Ctrl letters are not typed into the text.
+        ctrl(&mut app, 'x');
+        assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn ctrl_u_resets_the_port_picker_selection() {
+        let mut app = app();
+        app.open_text(Modal::Picker, "ttyS".into());
+        app.picker_index = 3;
+        ctrl(&mut app, 'u');
+        assert_eq!(app.input, "");
+        assert_eq!(app.picker_index, 0);
     }
 
     #[test]

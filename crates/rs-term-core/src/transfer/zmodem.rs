@@ -1,7 +1,9 @@
 //! ZMODEM transfers.
 //!
 //! `send` and `recv` are the two state machines; `frame` holds the wire
-//! format. Positions are 32-bit on the wire, so files over 4 GiB are refused.
+//! format. Positions are 32-bit on the wire, so files over 4 GiB are refused
+//! (sent: never started; received: a file announced larger, or data past
+//! 4 GiB, fails the transfer and deletes the partial file).
 //! The sender produces file data in bursts from `take_output`, so a caller
 //! that writes to the port between calls paces the transfer. Output queued
 //! before a transfer ends (a cancel sequence, the closing `OO`) stays available from
@@ -28,7 +30,7 @@ pub(super) fn sender(files: Vec<PathBuf>, now: Instant) -> Result<Box<dyn Transf
     Ok(Box::new(send::Sender::new(files, now)?))
 }
 
-/// Starts receiving into `dir`, which is created when missing.
+/// Starts receiving into `dir`, which must exist.
 pub(super) fn receiver(dir: PathBuf, now: Instant) -> Result<Box<dyn Transfer>, String> {
     Ok(Box::new(recv::Receiver::new(dir, now)?))
 }

@@ -45,8 +45,7 @@ impl App {
         let jobs = host.take_jobs();
         let acted = !jobs.is_empty();
         for job in jobs {
-            let reply = self.control_reply(&job.action);
-            job.answer(reply);
+            job.run(|action| self.control_reply(action));
         }
         acted
     }
@@ -58,7 +57,7 @@ impl App {
         }
         let sent = match action {
             Action::Send(text) => self.send_text(text).map(|_| ()),
-            Action::SendLn(text) => self.send_text(&format!("{text}\n")).map(|_| ()),
+            Action::SendLn(text) => self.send_text(&with_transmit_newline(text)).map(|_| ()),
             Action::SendHex(bytes) => self.session.apply_input(Input::Bytes(bytes.clone())),
             Action::Break => self.session.apply_input(Input::Break { hold: BREAK_HOLD }),
             Action::Status => return Reply::Ok(self.control_status()),
@@ -98,6 +97,15 @@ fn link_word(link: &Link) -> &'static str {
         Link::Open { .. } => "open",
         Link::Lost { .. } => "lost",
     }
+}
+
+/// `text` followed by one more line end. A paste turns `\r`, `\n` and `\r\n`
+/// into one transmit newline each, so a text that ends in a line end keeps
+/// it: the added `\n` after a `\r` must not merge into a `\r\n`.
+fn with_transmit_newline(text: &str) -> String {
+    let mut line = text.replace("\r\n", "\n").replace('\r', "\n");
+    line.push('\n');
+    line
 }
 
 #[cfg(test)]
@@ -146,5 +154,17 @@ mod tests {
             error_of(app.control_reply(&actions[0])),
             "transfer in progress"
         );
+    }
+
+    #[test]
+    fn sendln_adds_one_newline_after_a_text_that_ends_in_a_line_end() {
+        // Each `\n` is one transmit newline in a paste; a `\r` left in front
+        // of the added `\n` would merge with it into one.
+        assert_eq!(with_transmit_newline("AT"), "AT\n");
+        assert_eq!(with_transmit_newline(""), "\n");
+        assert_eq!(with_transmit_newline("AT\r"), "AT\n\n");
+        assert_eq!(with_transmit_newline("AT\n"), "AT\n\n");
+        assert_eq!(with_transmit_newline("AT\r\n"), "AT\n\n");
+        assert_eq!(with_transmit_newline("a\rb\r\nc"), "a\nb\nc\n");
     }
 }

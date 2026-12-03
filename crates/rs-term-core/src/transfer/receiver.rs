@@ -352,10 +352,13 @@ impl Receiver {
             self.incoming = Some(incoming);
             return Err(error);
         }
-        if let Some(seconds) = incoming.mtime.filter(|&seconds| seconds != 0) {
-            let _ = incoming
-                .file
-                .set_modified(UNIX_EPOCH + Duration::from_secs(seconds));
+        // A peer's time the platform cannot hold is skipped, not an error.
+        let stamp = incoming
+            .mtime
+            .filter(|&seconds| seconds != 0)
+            .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
+        if let Some(stamp) = stamp {
+            let _ = incoming.file.set_modified(stamp);
         }
         self.files_done += 1;
         self.bytes_done += incoming.written;
@@ -400,13 +403,16 @@ impl Receiver {
 }
 
 impl Transfer for Receiver {
-    fn feed(&mut self, bytes: &[u8], now: Instant) {
+    fn feed(&mut self, bytes: &[u8], now: Instant) -> usize {
+        let mut used = 0;
         for &byte in bytes {
             if self.finished() {
                 break;
             }
             self.on_byte(byte, now);
+            used += 1;
         }
+        used
     }
 
     fn poll(&mut self, now: Instant) -> TransferStatus {

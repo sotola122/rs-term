@@ -87,8 +87,10 @@ pub fn start(
 
 /// One running transfer.
 pub trait Transfer: Send {
-    /// Bytes received from the port.
-    fn feed(&mut self, bytes: &[u8], now: Instant);
+    /// Bytes received from the port. Returns how many of them the transfer
+    /// took: once it has ended (its last frame or acknowledgement is in),
+    /// the rest belongs to the terminal again and the caller shows it.
+    fn feed(&mut self, bytes: &[u8], now: Instant) -> usize;
     /// Run timers (timeouts, retries) and report where the transfer is.
     fn poll(&mut self, now: Instant) -> TransferStatus;
     /// Bytes to write to the port since the last call.

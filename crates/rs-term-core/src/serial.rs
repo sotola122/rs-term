@@ -19,8 +19,8 @@ mod tests;
 mod worker;
 
 use errors::{map_open_error, map_serial_error, named};
-pub(crate) use inuse::port_ready;
 pub use inuse::{port_in_use_by_other, InUse};
+pub(crate) use inuse::{port_ready, Readiness};
 pub use params::{
     list_ports, parse_switch, DataBits, Flow, Parity, PortInfo, PortKind, SerialParams, StopBits,
     UsbIdentity,

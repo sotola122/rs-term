@@ -140,6 +140,37 @@ fn parse_errors_name_the_line() {
 }
 
 #[test]
+fn deep_or_long_expressions_are_parse_errors() {
+    let parens = format!("send 'a'\nx = {}1{}", "(".repeat(100), ")".repeat(100));
+    let (line, message) = error(&parens);
+    assert_eq!(line, 2);
+    assert!(message.contains("nested too deeply"), "{message}");
+
+    let minus = format!("x = {}1", "-".repeat(100));
+    assert_eq!(error(&minus).0, 1);
+    assert!(error(&minus).1.contains("nested too deeply"));
+
+    // Far past anything a stack could take: still an error, not a crash.
+    let huge = format!("x = {}1{}", "(".repeat(1_000_000), ")".repeat(1_000_000));
+    assert!(error(&huge).1.contains("too long"));
+    let huge = format!("x = {}1", "-".repeat(1_000_000));
+    assert!(error(&huge).1.contains("too long"));
+
+    let chain = format!("\nx = 1{}", "+1".repeat(100_000));
+    let (line, message) = error(&chain);
+    assert_eq!(line, 2);
+    assert!(message.contains("too long"), "{message}");
+
+    let cond = format!("if 1{} = 1 then\nendif", "+1".repeat(100_000));
+    assert_eq!(error(&cond).0, 1);
+    assert!(error(&cond).1.contains("too long"));
+
+    // Moderate nesting is still fine.
+    let ok = format!("x = {}7{}\nsend 'a'", "(".repeat(60), ")".repeat(60));
+    assert_eq!(run(&ok).len(), 2);
+}
+
+#[test]
 fn block_errors_name_the_line() {
     assert_eq!(error("else"), (1, "'else' without 'if'".into()));
     assert_eq!(error("endif"), (1, "'endif' without 'if'".into()));

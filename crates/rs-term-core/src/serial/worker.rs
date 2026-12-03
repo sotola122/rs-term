@@ -25,7 +25,7 @@ const SEND_WAIT: Duration = Duration::from_micros(200);
 /// write returns only when the driver has taken every byte it was given: a
 /// large one would hold this thread (no reads, no commands, no cancel) for as
 /// long as the line needs to drain, and forever behind XOFF or a low CTS.
-const WRITE_CHUNK: usize = 512;
+pub(super) const WRITE_CHUNK: usize = 512;
 /// How long one pump keeps writing chunks before it goes back to reading.
 const PUMP_BUDGET: Duration = Duration::from_millis(10);
 /// Commands the session may hold back while the command channel is full.
@@ -270,8 +270,28 @@ struct Paced {
     char_delay: Duration,
     line_delay: Duration,
     eol: u8,
-    /// Earliest time the next step may be written.
-    next_at: Instant,
+}
+
+/// Bytes of the next paced step in `rest`: one byte with a character delay,
+/// a line with only a line delay, a chunk without delays. Only the next
+/// chunk is searched for the end of line, never the whole buffer.
+pub(super) fn paced_step_len(
+    rest: &[u8],
+    char_delay: Duration,
+    line_delay: Duration,
+    eol: u8,
+) -> usize {
+    let chunk = &rest[..rest.len().min(WRITE_CHUNK)];
+    if !char_delay.is_zero() {
+        1
+    } else if line_delay.is_zero() {
+        chunk.len()
+    } else {
+        chunk
+            .iter()
+            .position(|byte| *byte == eol)
+            .map_or(chunk.len(), |at| at + 1)
+    }
 }
 
 impl Paced {
@@ -279,20 +299,14 @@ impl Paced {
         self.bytes.len() - self.at
     }
 
-    /// Bytes of the next step: one byte with a character delay, a line with
-    /// only a line delay, a chunk without delays.
+    /// Bytes of the next step: see `paced_step_len`.
     fn step_len(&self) -> usize {
-        let rest = &self.bytes[self.at..];
-        if !self.char_delay.is_zero() {
-            1
-        } else if self.line_delay.is_zero() {
-            rest.len().min(WRITE_CHUNK)
-        } else {
-            rest.iter()
-                .position(|byte| *byte == self.eol)
-                .map_or(rest.len(), |at| at + 1)
-                .min(WRITE_CHUNK)
-        }
+        paced_step_len(
+            &self.bytes[self.at..],
+            self.char_delay,
+            self.line_delay,
+            self.eol,
+        )
     }
 
     fn delay_after(&self, last: u8) -> Duration {
@@ -314,6 +328,10 @@ struct Tx {
     pending_at: usize,
     paced: VecDeque<Paced>,
     break_until: Option<Instant>,
+    /// Earliest time the next byte may be written: the pacing delay after
+    /// the last paced line or character, which also holds back what is
+    /// queued behind it.
+    next_write_at: Option<Instant>,
     generation: u64,
     /// Since when the port has accepted no byte although some wait.
     stalled_since: Option<Instant>,
@@ -328,6 +346,7 @@ impl Tx {
             pending_at: 0,
             paced: VecDeque::new(),
             break_until: None,
+            next_write_at: None,
             generation,
             stalled_since: None,
             short_timeout: None,
@@ -345,28 +364,39 @@ impl Tx {
         self.pending.clear();
         self.pending_at = 0;
         self.paced.clear();
+        self.next_write_at = None;
         self.stalled_since = None;
+    }
+
+    /// The pacing delay after the last written byte has passed.
+    fn write_due(&self, now: Instant) -> bool {
+        self.next_write_at.is_none_or(|at| at <= now)
     }
 
     /// Something is ready to be written now (not merely waiting for a delay).
     fn has_ready_work(&self, now: Instant) -> bool {
-        self.pending_at < self.pending.len()
-            || self.paced.front().is_some_and(|front| front.next_at <= now)
+        (self.pending_at < self.pending.len() || !self.paced.is_empty()) && self.write_due(now)
     }
 
     /// The read timeout the port should have: short enough to meet the next
-    /// paced step while one is waiting, the port's own otherwise.
+    /// write while one waits for a pacing delay or is a paced step, the
+    /// port's own otherwise.
     fn wanted_timeout(&self, now: Instant) -> Option<Duration> {
+        let queued = self.pending_at < self.pending.len() || !self.paced.is_empty();
+        let delayed = self.next_write_at.filter(|at| queued && *at > now);
+        if let Some(at) = delayed {
+            return Some(
+                at.saturating_duration_since(now)
+                    .max(Duration::from_millis(1)),
+            );
+        }
         if self.pending_at < self.pending.len() {
             return None;
         }
-        let front = self.paced.front().filter(|front| front.has_delay())?;
-        Some(
-            front
-                .next_at
-                .saturating_duration_since(now)
-                .max(Duration::from_millis(1)),
-        )
+        self.paced
+            .front()
+            .filter(|front| front.has_delay())
+            .map(|_| Duration::from_millis(1))
     }
 
     fn start_queue(&mut self) {
@@ -428,7 +458,6 @@ fn handle_command(ctx: &mut IoCtx<'_>, out: &mut Outlet, command: Command) -> St
                     char_delay: Duration::ZERO,
                     line_delay: Duration::ZERO,
                     eol: b'\n',
-                    next_at: Instant::now(),
                 });
             }
             Step::Continue
@@ -454,7 +483,6 @@ fn handle_command(ctx: &mut IoCtx<'_>, out: &mut Outlet, command: Command) -> St
                 char_delay,
                 line_delay,
                 eol,
-                next_at: Instant::now(),
             });
             Step::Continue
         }
@@ -537,7 +565,9 @@ fn pump_tx(ctx: &mut IoCtx<'_>, out: &mut Outlet) {
     }
 
     if ctx.tx.pending_at < ctx.tx.pending.len() {
-        pump_pending(ctx, out);
+        if ctx.tx.write_due(Instant::now()) {
+            pump_pending(ctx, out);
+        }
     } else {
         pump_paced(ctx, out);
     }
@@ -575,7 +605,7 @@ fn pump_paced(ctx: &mut IoCtx<'_>, out: &mut Outlet) {
         let Some(front) = ctx.tx.paced.front() else {
             return;
         };
-        if front.next_at > now {
+        if !ctx.tx.write_due(now) {
             return;
         }
         let end = front.at + front.step_len();
@@ -588,13 +618,14 @@ fn pump_paced(ctx: &mut IoCtx<'_>, out: &mut Outlet) {
             return;
         };
         front.at += count;
-        let last = front.bytes[front.at - 1];
-        front.next_at = Instant::now() + front.delay_after(last);
-        let wait = !front.delay_after(last).is_zero();
+        let delay = front.delay_after(front.bytes[front.at - 1]);
         if front.at >= front.bytes.len() {
             ctx.tx.paced.pop_front();
         }
-        if count < offered || wait || started.elapsed() >= PUMP_BUDGET {
+        // The delay belongs to the line, not to the command: whatever is
+        // written next, paced or not, waits for it.
+        ctx.tx.next_write_at = (!delay.is_zero()).then(|| Instant::now() + delay);
+        if count < offered || !delay.is_zero() || started.elapsed() >= PUMP_BUDGET {
             return;
         }
     }

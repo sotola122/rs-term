@@ -77,19 +77,27 @@ impl Endpoint {
         self.path.as_path().to_fs_name::<GenericFilePath>()
     }
 
+    /// Connects to the endpoint. On Windows the pipe's server must run as
+    /// the current user.
     pub fn connect(&self) -> io::Result<Stream> {
-        Stream::connect(self.name()?)
+        let stream = Stream::connect(self.name()?)?;
+        platform::verify(&stream)?;
+        Ok(stream)
     }
 
     /// Starts listening. A leftover socket file nobody listens on is
-    /// replaced; a live endpoint is `InUse`. The socket file is removed by
-    /// `remove`, not by dropping the listener.
-    pub fn listen(&self) -> Result<Listener, BindError> {
+    /// replaced; a live endpoint is `InUse`. The probe, the removal and the
+    /// bind happen under a lock file, so two instances never replace each
+    /// other's socket. The socket file is removed by `release`, not by
+    /// dropping the listener.
+    pub fn listen(&self) -> Result<(Listener, Claim), BindError> {
         platform::prepare(&self.path)?;
-        match self.create() {
-            Ok(listener) => Ok(listener),
-            Err(error) => self.recover(error),
-        }
+        let _lock = platform::lock(&self.path)?;
+        let listener = match self.create() {
+            Ok(listener) => listener,
+            Err(error) => self.recover(error)?,
+        };
+        Ok((listener, Claim(platform::identity(&self.path))))
     }
 
     fn create(&self) -> io::Result<Listener> {
@@ -109,10 +117,24 @@ impl Endpoint {
         Err(BindError::Io(error))
     }
 
-    /// Removes what `listen` created. A pipe goes away with its listener.
-    pub fn remove(&self) {
-        platform::remove(&self.path);
+    /// Removes what `listen` created, and only that: a socket another
+    /// instance bound after ours was removed stays. A pipe goes away with
+    /// its listener.
+    pub fn release(&self, claim: &Claim) {
+        let _lock = platform::lock(&self.path);
+        platform::remove(&self.path, &claim.0);
     }
+}
+
+/// What `listen` bound, so that `release` removes that and nothing else.
+#[derive(Debug)]
+pub struct Claim(platform::Identity);
+
+/// Makes a blocked read or write on `stream` return, from another thread.
+/// Reads then end or fail; I/O started afterwards may block again, so this
+/// is repeated until the thread has stopped.
+pub fn interrupt(stream: &Stream) {
+    platform::interrupt(stream);
 }
 
 /// The names of the live endpoints, sorted.
@@ -132,12 +154,15 @@ pub fn list_in(dir: &std::path::Path) -> io::Result<Vec<String>> {
 
 #[cfg(unix)]
 mod platform {
-    use std::fs::{DirBuilder, Permissions};
+    use std::fs::{DirBuilder, File, OpenOptions, Permissions};
     use std::io;
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::fs::{
+        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    };
     use std::path::{Path, PathBuf};
 
-    use interprocess::local_socket::ListenerOptions;
+    use interprocess::local_socket::{ListenerOptions, Stream};
 
     use super::{valid_name, Endpoint};
 
@@ -203,8 +228,43 @@ mod platform {
         }
     }
 
-    pub fn remove(path: &Path) {
-        let _ = std::fs::remove_file(path);
+    /// Takes the lock file of `path` (`NAME.lock` next to `NAME.sock`) until
+    /// the returned file is dropped.
+    pub fn lock(path: &Path) -> io::Result<Option<File>> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path.with_extension("lock"))?;
+        file.lock()?;
+        Ok(Some(file))
+    }
+
+    /// The device and inode of the socket file at `path`.
+    pub type Identity = Option<(u64, u64)>;
+
+    pub fn identity(path: &Path) -> Identity {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+
+    /// Removes the file at `path` when it is the one `claim` names.
+    pub fn remove(path: &Path, claim: &Identity) {
+        if claim.is_some() && identity(path) == *claim {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub fn verify(_stream: &Stream) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn interrupt(stream: &Stream) {
+        let Stream::UdSocket(socket) = stream;
+        // SAFETY: the descriptor is open for as long as `stream` is borrowed.
+        unsafe { libc::shutdown(socket.as_fd().as_raw_fd(), libc::SHUT_RDWR) };
     }
 
     pub fn list() -> io::Result<Vec<String>> {
@@ -235,14 +295,24 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use std::io;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
     use std::path::{Path, PathBuf};
 
-    use interprocess::local_socket::ListenerOptions;
+    use interprocess::local_socket::traits::StreamCommon;
+    use interprocess::local_socket::{ListenerOptions, Stream};
     use interprocess::os::windows::local_socket::ListenerOptionsExt;
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
     use widestring::U16CString;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::System::IO::CancelIoEx;
 
-    use super::valid_name;
+    use super::{valid_name, Endpoint};
 
     const PREFIX: &str = "rs-term-";
     const PIPES: &str = r"\\.\pipe\";
@@ -268,7 +338,104 @@ mod platform {
         Ok(false)
     }
 
-    pub fn remove(_path: &Path) {}
+    /// A pipe needs no lock: creating one is atomic.
+    pub fn lock(_path: &Path) -> io::Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
+    /// A pipe disappears with its last handle, so there is nothing to tell
+    /// apart.
+    #[derive(Debug)]
+    pub struct Identity;
+
+    pub fn identity(_path: &Path) -> Identity {
+        Identity
+    }
+
+    pub fn remove(_path: &Path, _claim: &Identity) {}
+
+    pub fn interrupt(stream: &Stream) {
+        let Stream::NamedPipe(pipe) = stream;
+        let handle = pipe.as_handle().as_raw_handle();
+        // SAFETY: the handle is open for as long as `stream` is borrowed; a
+        // null `OVERLAPPED` cancels every request on it.
+        unsafe { CancelIoEx(handle, std::ptr::null()) };
+    }
+
+    /// Refuses a pipe whose server process runs as another user, so a pipe
+    /// another user created under this name never gets a request.
+    pub fn verify(stream: &Stream) -> io::Result<()> {
+        let pid = stream.peer_creds()?.pid().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The pipe server is unknown",
+            )
+        })?;
+        // SAFETY: plain calls; the handle is closed by `Handle`.
+        let server = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if server.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let server = Handle(server);
+        let theirs = user_of(server.0)?;
+        // SAFETY: the pseudo handle of this process needs no closing.
+        let ours = user_of(unsafe { GetCurrentProcess() })?;
+        // SAFETY: both buffers hold a `TOKEN_USER` whose SID points into them.
+        let same = unsafe { EqualSid(sid_of(&theirs), sid_of(&ours)) } != 0;
+        if same {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The pipe server runs as another user",
+            ))
+        }
+    }
+
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned and closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// The `TOKEN_USER` of the process, in a buffer aligned for it.
+    fn user_of(process: HANDLE) -> io::Result<Vec<u64>> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: `token` is a valid out pointer.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Handle(token);
+        let mut len = 0u32;
+        // SAFETY: with no buffer this only reports the size needed.
+        unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut len) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: the buffer is at least `len` bytes.
+        let read = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            )
+        };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buffer)
+    }
+
+    fn sid_of(buffer: &[u64]) -> PSID {
+        // SAFETY: `user_of` filled the buffer with a `TOKEN_USER`.
+        unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
 
     pub fn list() -> io::Result<Vec<String>> {
         let mut names = Vec::new();
@@ -277,7 +444,7 @@ mod platform {
             let Some(name) = file.to_str().and_then(|file| file.strip_prefix(PREFIX)) else {
                 continue;
             };
-            if valid_name(name) {
+            if valid_name(name) && Endpoint::named(name).is_ok_and(|e| e.connect().is_ok()) {
                 names.push(name.to_string());
             }
         }
@@ -327,5 +494,16 @@ mod tests {
     fn the_endpoint_path_is_a_pipe() {
         let path = Endpoint::named("bench1").unwrap().path().to_path_buf();
         assert_eq!(path, PathBuf::from(r"\\.\pipe\rs-term-bench1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_served_by_this_user_connects_and_is_listed() {
+        let name = format!("owner-check-{}", std::process::id());
+        let endpoint = Endpoint::named(&name).unwrap();
+        let (_listener, claim) = endpoint.listen().unwrap();
+        assert!(endpoint.connect().is_ok());
+        assert!(list().unwrap().contains(&name));
+        endpoint.release(&claim);
     }
 }

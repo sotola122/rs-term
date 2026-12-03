@@ -382,22 +382,38 @@ impl Decoder {
         }
     }
 
-    /// Parses `bytes`, appending what completed to `out`.
-    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<Event>) {
-        for &b in bytes {
+    /// Parses `bytes`, appending what completed to `out`. Stops after the
+    /// byte that completed something and returns how many bytes were used, so
+    /// the caller can tell where a frame ended; call again with the rest. A
+    /// byte that only ended a header (not its LF) is left in the rest.
+    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<Event>) -> usize {
+        let start = out.len();
+        for (i, &b) in bytes.iter().enumerate() {
             if b == CAN {
                 self.cans += 1;
                 if self.cans >= 5 {
                     self.cans = 0;
                     self.reset_to_idle();
                     out.push(Event::Cancel);
-                    continue;
+                    return i + 1;
                 }
             } else {
                 self.cans = 0;
             }
-            while !self.step(b, out) {}
+            while !self.step(b, out) {
+                if out.len() > start {
+                    // The byte follows the finished frame; it is looked at again.
+                    if b == CAN {
+                        self.cans -= 1;
+                    }
+                    return i;
+                }
+            }
+            if out.len() > start {
+                return i + 1;
+            }
         }
+        bytes.len()
     }
 
     fn reset_to_idle(&mut self) {

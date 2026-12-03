@@ -176,9 +176,10 @@ The default prefix is Ctrl+A (change it with `--prefix`). Press the prefix, then
 Notes:
 
 - Ctrl+C does not quit. It is sent to the port as `0x03`. Quit with the prefix, then `q`.
+- Text prompts (paths, string to send, baud rate, encoding, search): Backspace deletes a character, Ctrl+U clears the line and Ctrl+W deletes the word before the end. Enter confirms and Esc cancels. The search prompt starts with the last query: Enter alone searches for it again, and the first key typed replaces it.
 - Scrolling: mouse wheel (3 lines per step, over the status row too), or PgUp / PgDn (a page). This moves rs-term's own scrollback. Shift+PgUp / Shift+PgDn always scroll it. Plain PgUp / PgDn scroll it too, except while the device is on the alternate screen (a full-screen program such as vim or less): then they go to the device. Ctrl+PgUp and Alt+PgUp always go to the device. While a program on the device has the mouse (see `terminal.mouse_reporting`), the wheel goes to that program; Shift+wheel still scrolls here.
   Pressing Enter while scrolled back jumps to the latest output (and sends the newline as usual); other keys and new output do not move the view.
-- Keys sent to the port: Shift+Tab, Insert, F1 to F20, and Shift, Alt and Ctrl together with the arrows, Home, End, Insert, Delete, PgUp, PgDn and the F keys are sent as xterm sequences (for example Ctrl+Right is `ESC [ 1 ; 5 C`). Alt with any other key sends `ESC` before it. The numeric keypad is told apart from the main keys only when the host terminal supports the kitty keyboard protocol; the keypad then sends the application keypad sequences while the device has turned that mode on.
+- Keys sent to the port: Shift+Tab, Insert, F1 to F20, and Shift, Alt and Ctrl together with the arrows, Home, End, Insert, Delete, PgUp, PgDn and the F keys are sent as xterm sequences (for example Ctrl+Right is `ESC [ 1 ; 5 C`). Alt with any other key sends `ESC` before it. The numeric keypad sends the application keypad sequences while the device has turned that mode on only for keypad keys the host terminal reports as keypad keys, which needs the kitty keyboard protocol. Even then, keypad keys that type text (digits, `.`, `+`, `-`, `*`, `/`) arrive as plain characters, because asking the host to report them as keys would break typed text, dead keys and input methods.
 - After the prefix, a Ctrl or Alt key that is not a command is sent to the port and ends the prefix state. Any other key that is not a command is dropped.
 - Selection: drag with the mouse (Shift+drag while a program on the device has the mouse). The selection is copied with OSC 52, and also to the OS clipboard when it can be opened. If both fail, the status line shows `Copy failed: ...`.
 - Paste: a bracketed paste from the host terminal is sent to the port as text; prefix then `p`, or Shift+Insert, pastes the OS clipboard. Ctrl+V is not a paste key: it is sent to the port as `0x16`. After any paste the status line shows `Pasted N bytes`, the number of bytes queued for the port in the session encoding (including the newline conversion and, when the device enabled bracketed paste, its markers).
@@ -249,7 +250,7 @@ Prefix then `x` opens a menu with the protocol and the direction (Up/Down pick t
 | XMODEM | One file, 128-byte blocks. The receiver asks for CRC (`C`) and falls back to the checksum after three tries. |
 | XMODEM-1K | One file, 1024-byte blocks with CRC. Toward a receiver that only knows the checksum it sends 128-byte blocks. |
 | YMODEM | A batch of files. Each file starts with a header block with its name, size and modification time, which the receiver applies. |
-| ZMODEM | A batch of files, with crash recovery. |
+| ZMODEM | A batch of files, up to 4 GiB each. A file that is sent can resume where the receiver asks (ZRPOS, ZCRC); a file that is received always starts from the beginning. |
 
 What the path means:
 
@@ -260,7 +261,7 @@ What the path means:
 
 XMODEM has no file size. A received file loses the SUB (`0x1A`) padding at its end, and with it any SUB bytes the original ended with. YMODEM carries the size, so the received file has exactly the original length.
 
-While a transfer runs it owns the line: the screen, the text log and the scrollback do not see the received bytes (the binary log and the RX counter do), and keys, pastes and strings are not sent. Prefix then `x` or Esc cancels (a cancel sequence goes to the other side; a file XMODEM or YMODEM was still receiving is deleted). Prefix then `q` and `?` still work. A block is asked for or sent again up to 10 times and waits 10 seconds for an answer; the first answer from the other side may take 60 seconds. If the port is lost or closed the transfer fails. The status line shows the progress and, at the end, `Transfer failed: <reason>` or a summary such as `Received foo.bin (1234 bytes)`.
+While a transfer runs it owns the line: the screen, the text log and the scrollback do not see the received bytes (the binary log and the RX counter do), and nothing else is written to the port: keys, pastes, strings, mouse and focus reports, break and the terminal's answers to device queries are refused or dropped until the transfer has ended. A transfer does not start while an earlier paced send or backlog is still going out; the prompt says the line is busy, so try again when it is done. The program feeds the port only as fast as it drains (about one second of data at the current baud rate is queued at most), so a slow line does not make the protocol time out on data that is still waiting. Prefix then `x` or Esc cancels: what was still queued for the port is dropped, the cancel sequence goes out to the other side (the program waits a moment for it to leave the port, also when it quits), and a file XMODEM, YMODEM or ZMODEM was still receiving is deleted. Bytes that follow the end of a transfer in the same read, such as the start of the device's next output, appear on the screen as usual. Prefix then `q` and `?` still work. XMODEM and YMODEM ask for or send a block again up to 10 times and wait 10 seconds for an answer; the first answer from the other side may take 60 seconds. ZMODEM sends its last frame again after 10 seconds without an answer, up to 6 times, and then fails; received file data counts as an answer, and while a sender streams data, 30 seconds without a frame from the receiver make it ask for an acknowledgement (each ask uses one of the 6 repeats). If the port is lost or closed the transfer fails. The status line shows the progress and, at the end, `Transfer failed: <reason>` or a summary such as `Received foo.bin (1234 bytes)`.
 
 Start the other side first or right after: the receiver repeats its start request every 3 seconds, and a sender waits for it.
 
@@ -325,7 +326,7 @@ A macro that loops without waiting does not freeze rs-term: it runs a bounded nu
 | Linux | Unix domain socket `$XDG_RUNTIME_DIR/rs-term/NAME.sock`, or `/tmp/rs-term-<uid>/NAME.sock` when `XDG_RUNTIME_DIR` is not set. The directory is private to the user (mode `0700`). |
 | Windows | Named pipe `\\.\pipe\rs-term-NAME`, open to the current user only. |
 
-A socket file left behind by a process that is gone is replaced. If another rs-term is listening on the name, the status line says so and no endpoint is opened. The socket file is removed when rs-term exits.
+A socket file left behind by a process that is gone is replaced; two rs-term started at once on the same name take turns (through `NAME.lock` next to the socket), so one of them gets the name and the other sees it in use. If another rs-term is listening on the name, the status line says so and no endpoint is opened. When rs-term exits, it closes the connections of its clients and removes the socket file it created (not one another rs-term bound since).
 
 ### `rs-term ctl`
 
@@ -334,7 +335,7 @@ rs-term ctl NAME REQUEST...
 rs-term ctl --list
 ```
 
-`rs-term ctl` joins the arguments after `NAME` with spaces into one request line, sends it and prints the payload of the reply to stdout. The exit status is `0` for `ok`, `1` for `err` (the message goes to stderr) and `2` for a usage or connect error. `--list` prints the live endpoints, one name per line.
+`rs-term ctl` joins the arguments after `NAME` with spaces into one request line, sends it and prints the payload of the reply to stdout. The exit status is `0` for `ok`, `1` for `err` (the message goes to stderr) and `2` for a usage or connect error. `--list` prints the live endpoints, one name per line. On Windows `rs-term ctl` talks only to a pipe whose server process runs as the current user, and `--list` shows only those.
 
 ```sh
 rs-term /dev/ttyUSB0 --control bench1      # in one pane

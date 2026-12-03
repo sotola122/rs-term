@@ -17,6 +17,8 @@ use crate::transfer::{Transfer, TransferProgress, TransferStatus};
 const OO_WAIT: Duration = Duration::from_secs(1);
 /// Longest local file name kept, in bytes.
 const MAX_NAME: usize = 200;
+/// Positions are 32-bit on the wire: nothing past this is received.
+const MAX_POS: u64 = u32::MAX as u64;
 
 /// What the next data subpacket belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,7 @@ enum Expect {
 
 struct Incoming {
     file: File,
+    path: PathBuf,
     /// The name as the sender announced it.
     wire_name: String,
     size: Option<u64>,
@@ -72,7 +75,9 @@ impl Receiver {
     /// A receiver that announces other capabilities (ESCCTL, no CRC-32, a
     /// buffer size).
     pub fn with_caps(dir: PathBuf, now: Instant, flags: u8, buf: u16) -> Result<Self, String> {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !dir.is_dir() {
+            return Err(format!("{} is not a directory", dir.display()));
+        }
         let mut receiver = Self {
             dir,
             dec: Decoder::new(),
@@ -127,8 +132,16 @@ impl Receiver {
         if abort {
             self.out.extend_from_slice(&abort_sequence());
         }
-        self.cur = None;
+        self.discard();
         self.status = Some(TransferStatus::Failed(format!("ZMODEM: {msg}")));
+    }
+
+    /// Drops the file being received and deletes what was written of it.
+    fn discard(&mut self) {
+        if let Some(c) = self.cur.take() {
+            drop(c.file);
+            let _ = std::fs::remove_file(&c.path);
+        }
     }
 
     fn on_event(&mut self, event: Event) {
@@ -187,7 +200,7 @@ impl Receiver {
     }
 
     fn finish_file(&mut self) {
-        let Some(c) = self.cur.take() else { return };
+        let Some(c) = &self.cur else { return };
         if let Some(size) = c.size.filter(|&s| s != 0) {
             if size != c.offset {
                 let msg = format!(
@@ -197,9 +210,14 @@ impl Receiver {
                 return self.fail(&msg, true);
             }
         }
-        if let Some(secs) = c.mtime.filter(|&m| m != 0) {
+        let Some(c) = self.cur.take() else { return };
+        let stamp = c
+            .mtime
+            .filter(|&m| m != 0)
+            .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+        if let Some(stamp) = stamp {
             // The time stamp is a courtesy; a failure leaves the file intact.
-            let _ = c.file.set_modified(UNIX_EPOCH + Duration::from_secs(secs));
+            let _ = c.file.set_modified(stamp);
         }
         self.progress.files_done += 1;
         self.expect = Expect::Nothing;
@@ -268,7 +286,11 @@ impl Receiver {
             .as_ref()
             .is_some_and(|c| c.offset == 0 && c.wire_name == wire_name);
         if !repeated {
-            self.cur = None;
+            self.discard();
+            if size.is_some_and(|s| s > MAX_POS) {
+                let msg = format!("{wire_name}: over 4 GiB, too large for ZMODEM");
+                return self.fail(&msg, true);
+            }
             let (file, local) = match create_unique(&self.dir, &wire_name) {
                 Ok(created) => created,
                 Err(e) => return self.fail(&format!("{wire_name}: {e}"), true),
@@ -278,6 +300,7 @@ impl Receiver {
             self.progress.total = size;
             self.cur = Some(Incoming {
                 file,
+                path: self.dir.join(&self.progress.file),
                 wire_name,
                 size,
                 mtime,
@@ -289,15 +312,29 @@ impl Receiver {
 
     fn write_data(&mut self, data: &[u8], end: u8) {
         let Some(c) = self.cur.as_mut() else { return };
+        let next = c.offset + data.len() as u64;
+        // An announced size is below `MAX_POS`: `open_file` refuses larger ones.
+        let announced = c.size.filter(|&s| s != 0);
+        if next > announced.unwrap_or(MAX_POS) {
+            let why = if announced.is_some() {
+                "more data than announced"
+            } else {
+                "over 4 GiB, too large for ZMODEM"
+            };
+            let msg = format!("{}: {why}", self.progress.file);
+            return self.fail(&msg, true);
+        }
         if let Err(e) = c.file.write_all(data) {
             let msg = format!("{}: {e}", self.progress.file);
             return self.fail(&msg, true);
         }
-        c.offset += data.len() as u64;
-        self.progress.bytes = c.offset;
-        let offset = c.offset;
+        c.offset = next;
+        self.progress.bytes = next;
+        // Data that arrives is progress: only an idle line times out.
+        self.since = self.now;
+        self.retries = 0;
         if matches!(end, ZCRCQ | ZCRCW) {
-            self.send_hex(Header::pos(ZACK, offset as u32));
+            self.send_hex(Header::pos(ZACK, next as u32));
         }
         if matches!(end, ZCRCE | ZCRCW) {
             self.expect = Expect::Nothing;
@@ -317,14 +354,16 @@ impl Receiver {
         }
     }
 
-    /// Looks for the sender's `OO` after our ZFIN.
-    fn scan_oo(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+    /// Looks for the sender's `OO` after our ZFIN; returns how many bytes it
+    /// ends after.
+    fn scan_oo(&mut self, bytes: &[u8]) -> Option<usize> {
+        for (i, &b) in bytes.iter().enumerate() {
             self.oo = if b == b'O' { self.oo + 1 } else { 0 };
             if self.oo >= 2 {
-                return self.finish();
+                return Some(i + 1);
             }
         }
+        None
     }
 
     fn finish(&mut self) {
@@ -336,25 +375,37 @@ impl Receiver {
 }
 
 impl Transfer for Receiver {
-    fn feed(&mut self, bytes: &[u8], now: Instant) {
+    fn feed(&mut self, bytes: &[u8], now: Instant) -> usize {
         self.now = now;
         if self.status.is_some() {
-            return;
+            return 0;
         }
         if self.finishing.is_some() {
-            self.scan_oo(bytes);
-            if self.status.is_some() {
-                return;
+            if let Some(used) = self.scan_oo(bytes) {
+                self.finish();
+                return used;
             }
         }
         let mut events = Vec::new();
-        self.dec.push(bytes, &mut events);
-        for event in events {
-            if self.status.is_some() {
-                break;
+        let mut at = 0;
+        while at < bytes.len() {
+            at += self.dec.push(&bytes[at..], &mut events);
+            let was_finishing = self.finishing.is_some();
+            for event in events.drain(..) {
+                self.on_event(event);
+                if self.status.is_some() {
+                    return at;
+                }
             }
-            self.on_event(event);
+            if !was_finishing && self.finishing.is_some() {
+                // Our ZFIN just went out; the sender's `OO` may follow.
+                if let Some(used) = self.scan_oo(&bytes[at..]) {
+                    self.finish();
+                    return at + used;
+                }
+            }
         }
+        at
     }
 
     fn poll(&mut self, now: Instant) -> TransferStatus {

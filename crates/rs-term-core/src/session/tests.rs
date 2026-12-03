@@ -3,7 +3,7 @@
 use super::*;
 use crate::codec::{ReceiveNewline, TransmitNewline};
 use crate::log::{LogTarget, Rotate};
-use crate::serial::{DataBits, Parity, StopBits};
+use crate::serial::{DataBits, Parity, Readiness, StopBits};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Mutex, MutexGuard};
@@ -1209,7 +1209,7 @@ fn reconnecting(interval: Duration) -> Session {
         enabled: true,
         interval,
     });
-    session.recovery.probe = Box::new(|_| true);
+    session.recovery.probe = Box::new(|_| Readiness::Ready);
     session
 }
 
@@ -1323,7 +1323,13 @@ fn a_missing_or_busy_device_is_not_tried() {
     let mut session = reconnecting(SEC);
     let present = Arc::new(AtomicBool::new(false));
     let probe = Arc::clone(&present);
-    session.recovery.probe = Box::new(move |_| probe.load(Ordering::SeqCst));
+    session.recovery.probe = Box::new(move |_| {
+        if probe.load(Ordering::SeqCst) {
+            Readiness::Ready
+        } else {
+            Readiness::NotReady
+        }
+    });
     let mut rx = session.connect_with(com3(), open).unwrap();
     lose_port(&mut session, &mut rx);
     let base = Instant::now();
@@ -1337,10 +1343,36 @@ fn a_missing_or_busy_device_is_not_tried() {
 }
 
 #[test]
+fn a_device_the_probe_cannot_tell_is_tried_every_few_seconds() {
+    let (_first, open) = open_shared(lost_read());
+    let mut session = reconnecting(SEC);
+    session.recovery.probe = Box::new(|_| Readiness::Unsure);
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    let base = Instant::now();
+    let pending = session
+        .due_reopen_with(base + 6 * SEC, failing_open("Port not found"))
+        .expect("tried although nothing says the device is there");
+    assert!(session.finish_connect(pending.open()).is_err());
+    assert!(
+        session
+            .due_reopen_with(base + 10 * SEC, failing_open("unused"))
+            .is_none(),
+        "not again before the blind interval is over"
+    );
+    let (_second, open) = open_shared(empty_state());
+    let pending = session
+        .due_reopen_with(base + 11 * SEC, Box::new(open))
+        .expect("the open decides");
+    session.finish_connect(pending.open()).unwrap();
+    assert!(matches!(session.link(), Link::Open { .. }));
+}
+
+#[test]
 fn without_auto_reconnect_a_lost_port_stays_lost() {
     let (_first, open) = open_shared(lost_read());
     let mut session = session();
-    session.recovery.probe = Box::new(|_| true);
+    session.recovery.probe = Box::new(|_| Readiness::Ready);
     let mut rx = session.connect_with(com3(), open).unwrap();
     lose_port(&mut session, &mut rx);
     assert!(matches!(session.link(), Link::Lost { .. }));
@@ -1407,7 +1439,7 @@ fn a_failed_first_open_wait_is_cancelled_by_a_disconnect() {
 #[test]
 fn a_failed_first_open_stays_disconnected_without_auto_reconnect() {
     let mut session = session();
-    session.recovery.probe = Box::new(|_| true);
+    session.recovery.probe = Box::new(|_| Readiness::Ready);
     let result = session.connect_with(com3(), |_| {
         Err(PortError::Io {
             message: "busy".into(),
@@ -1447,6 +1479,56 @@ fn switching_the_policy_moves_between_lost_and_waiting() {
 }
 
 #[test]
+fn turning_auto_reconnect_off_stops_a_loss_retry_that_is_running() {
+    let (_first, open) = open_shared(lost_read());
+    let mut session = reconnecting(SEC);
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    let pending = session
+        .due_reopen_with(Instant::now() + 60 * SEC, failing_open("Port not found"))
+        .unwrap();
+    assert!(matches!(session.link(), Link::Opening { .. }));
+    session.set_reconnect(ReconnectPolicy::default());
+    let result = session.finish_connect(pending.open());
+    assert!(matches!(result, Err(OpenError::Port(_))));
+    match session.link() {
+        Link::Lost {
+            error: PortError::Io { message },
+            ..
+        } => assert_eq!(message, "Port not found"),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(session.recovery.wait.is_none());
+    assert!(session
+        .due_reopen_with(Instant::now() + 3600 * SEC, failing_open("unused"))
+        .is_none());
+}
+
+#[test]
+fn a_hand_over_keeps_waiting_when_auto_reconnect_is_off() {
+    let (_first, open) = open_shared(empty_state());
+    let mut session = session();
+    session.recovery.probe = Box::new(|_| Readiness::Ready);
+    let _rx = session.connect_with(com3(), open).unwrap();
+    session.release(Duration::ZERO).unwrap();
+    let pending = session
+        .due_reopen_with(Instant::now() + 60 * SEC, failing_open("busy"))
+        .unwrap();
+    assert!(session.finish_connect(pending.open()).is_err());
+    // The other program still has the port: still waiting, whatever the
+    // policy says, also after the policy is switched.
+    assert!(matches!(session.link(), Link::Waiting { .. }));
+    session.set_reconnect(ReconnectPolicy::default());
+    assert!(matches!(session.link(), Link::Waiting { .. }));
+    let (_second, open) = open_shared(empty_state());
+    let pending = session
+        .due_reopen_with(Instant::now() + 3600 * SEC, Box::new(open))
+        .expect("tried again");
+    session.finish_connect(pending.open()).unwrap();
+    assert!(matches!(session.link(), Link::Open { .. }));
+}
+
+#[test]
 fn a_disconnect_cancels_waiting_and_a_running_retry() {
     let (_first, open) = open_shared(lost_read());
     let mut session = reconnecting(SEC);
@@ -1478,7 +1560,13 @@ fn release_closes_the_port_and_reopens_after_the_settle_time() {
     let mut session = session();
     let free = Arc::new(AtomicBool::new(true));
     let probe = Arc::clone(&free);
-    session.recovery.probe = Box::new(move |_| probe.load(Ordering::SeqCst));
+    session.recovery.probe = Box::new(move |_| {
+        if probe.load(Ordering::SeqCst) {
+            Readiness::Ready
+        } else {
+            Readiness::NotReady
+        }
+    });
     let _rx = session.connect_with(com3(), open).unwrap();
     session.release(3 * SEC).unwrap();
     assert!(matches!(
@@ -2538,4 +2626,216 @@ fn the_modem_lines_are_known_only_while_the_port_reports_them() {
     assert_eq!(session.modem_lines(), Some(lines));
     session.apply_event(IoEvent::PortLost(PortError::Closed));
     assert_eq!(session.modem_lines(), None);
+}
+
+/// A file transfer owns the transmit side of the port (`reserve_tx`).
+mod tx_reservation {
+    use super::*;
+
+    fn open_session(state: PortState, baud: u32) -> (Session, Arc<Mutex<PortState>>, EventRx) {
+        let (state, open) = open_shared(state);
+        let mut session = session();
+        let params = SerialParams {
+            baud_rate: baud,
+            ..SerialParams::default()
+        };
+        let rx = session.connect_with(params, open).unwrap();
+        (session, state, rx)
+    }
+
+    fn settled(state: &Arc<Mutex<PortState>>, expected: &[u8]) {
+        wait_written(state, expected.len());
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(lock(state).written, expected);
+    }
+
+    #[test]
+    fn every_other_writer_is_refused_or_dropped_while_the_line_is_reserved() {
+        let (mut session, state, _rx) = open_session(empty_state(), 115_200);
+        // Mouse and focus reporting on, so that they would write if allowed.
+        session.apply_rx(b"\x1b[?1000h\x1b[?1006h\x1b[?1004h");
+        session.reserve_tx().unwrap();
+        assert!(session.tx_reserved());
+        assert_eq!(session.reserve_tx(), Err(SessionError::LineBusy));
+
+        let busy = |result: Result<(), SessionError>| {
+            assert_eq!(result, Err(SessionError::LineBusy));
+        };
+        busy(session.apply_input(Input::Key(KeyInput::Char('a'))));
+        busy(session.apply_input(Input::Key(KeyInput::Enter)));
+        busy(session.apply_input(Input::Text("hi".into())));
+        busy(session.apply_input(Input::Bytes(vec![1, 2])));
+        busy(session.apply_input(Input::Break {
+            hold: Duration::from_millis(10),
+        }));
+        busy(session.apply_input(Input::Cancel));
+        busy(session.paste("pasted").map(|_| ()));
+        busy(
+            session
+                .paste_paced("p", Duration::from_millis(1), Duration::ZERO)
+                .map(|_| ()),
+        );
+        busy(
+            session
+                .send_paced(vec![1], Duration::ZERO, Duration::ZERO)
+                .map(|_| ()),
+        );
+        busy(
+            session
+                .send_paced(vec![1], Duration::from_millis(1), Duration::ZERO)
+                .map(|_| ()),
+        );
+        busy(
+            session
+                .send_literal("x", true, Duration::ZERO, Duration::ZERO)
+                .map(|_| ()),
+        );
+
+        // Reports nobody asked for by hand are dropped without an error.
+        let click = MouseReport {
+            kind: MouseKind::Press(MouseButton::Left),
+            column: 0,
+            row: 0,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        assert_eq!(session.apply_input(Input::Mouse(click)), Ok(()));
+        assert_eq!(session.apply_input(Input::Focus(true)), Ok(()));
+        // A device status query is answered by nobody, and says nothing.
+        session.apply_rx(b"\x1b[5n");
+        assert!(session.note().is_none(), "{:?}", session.note());
+
+        session.send_reserved(b"xfer".to_vec()).unwrap();
+        settled(&state, b"xfer");
+
+        session.release_tx();
+        assert!(!session.tx_reserved());
+        session.apply_input(Input::Text("ok".into())).unwrap();
+        settled(&state, b"xferok");
+    }
+
+    #[test]
+    fn mouse_and_focus_reports_resume_after_the_release() {
+        let (mut session, state, _rx) = open_session(empty_state(), 115_200);
+        session.apply_rx(b"\x1b[?1004h");
+        session.reserve_tx().unwrap();
+        session.apply_input(Input::Focus(true)).unwrap();
+        session.release_tx();
+        session.apply_input(Input::Focus(false)).unwrap();
+        settled(&state, b"\x1b[O");
+    }
+
+    #[test]
+    fn a_transfer_does_not_start_behind_a_paced_send_or_a_backlog() {
+        let (mut session, _state, _rx) = open_session(empty_state(), 115_200);
+        session
+            .send_paced(vec![b'x'; 20], Duration::from_millis(100), Duration::ZERO)
+            .unwrap();
+        assert_eq!(session.reserve_tx(), Err(SessionError::LineBusy));
+        assert!(!session.tx_reserved());
+        // Dropping what is waiting frees the line.
+        session.apply_input(Input::Cancel).unwrap();
+        assert_eq!(session.tx_in_flight(), 0);
+        session.reserve_tx().unwrap();
+    }
+
+    #[test]
+    fn the_window_is_one_second_of_data_between_one_and_sixteen_kib() {
+        let (mut session, _state, _rx) = open_session(empty_state(), 300);
+        assert_eq!(session.tx_window(), 1024);
+        session.params.baud_rate = 9_600;
+        assert_eq!(session.tx_window(), 1024);
+        session.params.baud_rate = 38_400;
+        assert_eq!(session.tx_window(), 3_840);
+        session.params.baud_rate = 921_600;
+        assert_eq!(session.tx_window(), 16 * 1024);
+    }
+
+    #[test]
+    fn the_in_flight_bound_stops_output_pulls_until_the_port_drains() {
+        let (mut session, state, _rx) = open_session(
+            PortState {
+                allow_write: false,
+                ..empty_state()
+            },
+            9_600,
+        );
+        session.reserve_tx().unwrap();
+        assert!(session.tx_has_room());
+        session.send_reserved(vec![1; 600]).unwrap();
+        assert_eq!(session.tx_in_flight(), 600);
+        assert!(session.tx_has_room(), "600 of 1024 bytes in flight");
+        session.send_reserved(vec![2; 600]).unwrap();
+        assert_eq!(session.tx_in_flight(), 1200);
+        assert!(!session.tx_has_room(), "the window is full");
+
+        lock(&state).allow_write = true;
+        wait_until(|| session.tx_has_room());
+        wait_until(|| session.tx_in_flight() == 0);
+        assert_eq!(lock(&state).written.len(), 1200);
+    }
+
+    #[test]
+    fn cancel_drops_queued_data_before_the_abort_bytes() {
+        let (mut session, state, _rx) = open_session(
+            PortState {
+                allow_write: false,
+                ..empty_state()
+            },
+            115_200,
+        );
+        session.reserve_tx().unwrap();
+        session.send_reserved(vec![7; 3000]).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        session.cancel_reserved_tx().unwrap();
+        assert_eq!(
+            session.tx_in_flight(),
+            0,
+            "the dropped data is not in flight"
+        );
+        session.send_reserved(b"ABORT".to_vec()).unwrap();
+        assert_eq!(session.tx_in_flight(), 5);
+        lock(&state).allow_write = true;
+        settled(&state, b"ABORT");
+        wait_until(|| session.tx_in_flight() == 0);
+    }
+
+    #[test]
+    fn bytes_after_the_transfer_reach_the_screen_without_being_counted_again() {
+        let dir = std::env::temp_dir().join(format!("rs-term-remainder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("raw.bin");
+        let mut session = session();
+        session
+            .log(LogCommand::Start(LogTarget::Binary {
+                path: path.clone(),
+                append: false,
+                rotate: Rotate {
+                    max_bytes: 64 * 1024,
+                    keep: 2,
+                },
+            }))
+            .unwrap();
+        session.set_rx_tap(true);
+        session.set_raw_capture(true);
+        session.apply_rx(b"\x06login:");
+        let raw = session.take_raw_rx();
+        assert_eq!(raw, b"\x06login:");
+        assert_eq!(
+            visible(&session),
+            "",
+            "a transfer's bytes stay off the screen"
+        );
+        // The transfer took the ACK; the rest is the terminal's.
+        session.set_raw_capture(false);
+        session.apply_rx_remainder(&raw[1..]);
+        assert_eq!(visible(&session), "login:");
+        assert_eq!(session.take_rx_text(), "login:");
+        assert_eq!(session.rx_bytes(), 7);
+        session.log(LogCommand::Stop).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\x06login:");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

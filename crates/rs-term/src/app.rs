@@ -199,7 +199,7 @@ impl App {
     /// port thread has dropped the port, so the OS never closes a port that
     /// is still marked exclusive. Run it before the terminal is restored.
     pub fn shutdown(&mut self) {
-        self.cancel_transfer();
+        self.shutdown_transfer();
         self.events = None;
         self.opening = None;
         self.session.close();
@@ -291,12 +291,7 @@ impl App {
             return;
         }
         if self.modal.is_some() {
-            for ch in text.chars() {
-                if ch != '\n' && ch != '\r' {
-                    self.input.push(ch);
-                }
-            }
-            self.filter_changed();
+            self.paste_into_input(&text);
             return;
         }
         self.prefix_armed = false;

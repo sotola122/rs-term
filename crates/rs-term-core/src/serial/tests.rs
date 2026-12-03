@@ -285,6 +285,73 @@ fn windows_cannot_tell_who_holds_a_port() {
     assert_eq!(port_in_use_by_other("COM77"), InUse::Unknown);
 }
 
+#[test]
+fn a_listing_that_fails_or_misses_a_port_leaves_it_unknown_not_missing() {
+    use super::inuse::{presence_in_listing, Presence};
+    let listing = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
+    assert_eq!(
+        presence_in_listing("COM3", || listing(&["COM1", "com3"])),
+        Presence::Present
+    );
+    assert_eq!(
+        presence_in_listing(r"\\.\COM12", || listing(&["COM12"])),
+        Presence::Present
+    );
+    assert_eq!(
+        presence_in_listing("COM3", || listing(&["COM1"])),
+        Presence::Unknown
+    );
+    assert_eq!(presence_in_listing("COM3", || None), Presence::Unknown);
+}
+
+#[test]
+fn only_a_missing_or_held_device_is_not_ready_and_an_unknown_one_is_tried() {
+    use super::inuse::{readiness, Presence, Readiness};
+    assert_eq!(readiness(Presence::Present, InUse::Free), Readiness::Ready);
+    assert_eq!(
+        readiness(Presence::Present, InUse::Unknown),
+        Readiness::Ready
+    );
+    assert_eq!(
+        readiness(Presence::Present, InUse::Busy),
+        Readiness::NotReady
+    );
+    assert_eq!(
+        readiness(Presence::Missing, InUse::Free),
+        Readiness::NotReady
+    );
+    assert_eq!(
+        readiness(Presence::Unknown, InUse::Unknown),
+        Readiness::Unsure
+    );
+    assert_eq!(
+        readiness(Presence::Unknown, InUse::Busy),
+        Readiness::NotReady
+    );
+}
+
+#[test]
+fn a_paced_line_is_looked_for_in_the_next_chunk_only() {
+    use super::worker::{paced_step_len, WRITE_CHUNK};
+    let line = Duration::from_millis(1);
+    let none = Duration::ZERO;
+    let mut bytes = vec![b'x'; 3 * WRITE_CHUNK];
+    // No end of line in reach: one chunk.
+    assert_eq!(paced_step_len(&bytes, none, line, b'\n'), WRITE_CHUNK);
+    // One beyond the chunk does not change that.
+    bytes[WRITE_CHUNK + 88] = b'\n';
+    assert_eq!(paced_step_len(&bytes, none, line, b'\n'), WRITE_CHUNK);
+    // The last byte of the chunk ends the line.
+    bytes[WRITE_CHUNK - 1] = b'\n';
+    assert_eq!(paced_step_len(&bytes, none, line, b'\n'), WRITE_CHUNK);
+    // An earlier one ends it there, end of line included.
+    bytes[10] = b'\n';
+    assert_eq!(paced_step_len(&bytes, none, line, b'\n'), 11);
+    assert_eq!(paced_step_len(&bytes[..4], none, line, b'\n'), 4);
+    // A character delay steps by byte; no delay by chunk.
+    assert_eq!(paced_step_len(&bytes, line, none, b'\n'), 1);
+    assert_eq!(paced_step_len(&bytes, none, none, b'\n'), WRITE_CHUNK);
+}
 #[cfg(target_os = "linux")]
 mod in_use_scan {
     use std::fs::{self, File};
@@ -400,6 +467,8 @@ mod worker_flow {
         /// Entries of `reads` handed to the thread so far.
         taken: usize,
         written: Vec<u8>,
+        /// When each accepted `write` happened.
+        write_times: Vec<Instant>,
         /// `write` calls, accepted or not.
         attempts: usize,
         /// The longest buffer a `write` was offered.
@@ -460,6 +529,7 @@ mod worker_flow {
             state.largest_offer = state.largest_offer.max(buf.len());
             let count = state.max_write.unwrap_or(buf.len()).min(buf.len());
             state.written.extend_from_slice(&buf[..count]);
+            state.write_times.push(Instant::now());
             Ok(count)
         }
 
@@ -817,5 +887,54 @@ mod worker_flow {
         assert_eq!(written.load(Ordering::Relaxed), expected.len() as u64);
         drop(state);
         join(handle, 0);
+    }
+
+    /// `first` is paced with `delay` after its only byte, then `next` is
+    /// sent: how long after the first write the second one came.
+    fn gap_after_a_paced_byte(delay: Duration, next: Command, expect: &[u8]) -> Duration {
+        let mut rig = start(Script::default());
+        rig.send(Command::Paced {
+            generation: 0,
+            bytes: b"a".to_vec(),
+            char_delay: delay,
+            line_delay: Duration::ZERO,
+            eol: b'\n',
+        });
+        rig.send(next);
+        wait_until("both writes", || lock(&rig.script).written == expect);
+        let times = lock(&rig.script).write_times.clone();
+        join(rig.handle, 0);
+        times[1] - times[0]
+    }
+
+    #[test]
+    fn the_delay_after_the_last_paced_byte_holds_back_a_plain_write() {
+        let delay = Duration::from_millis(150);
+        let gap = gap_after_a_paced_byte(
+            delay,
+            Command::Write {
+                generation: 0,
+                bytes: b"b".to_vec(),
+            },
+            b"ab",
+        );
+        assert!(gap >= delay, "written {gap:?} after the paced byte");
+    }
+
+    #[test]
+    fn the_delay_after_the_last_paced_byte_holds_back_the_next_paced_send() {
+        let delay = Duration::from_millis(150);
+        let gap = gap_after_a_paced_byte(
+            delay,
+            Command::Paced {
+                generation: 0,
+                bytes: b"b".to_vec(),
+                char_delay: Duration::ZERO,
+                line_delay: Duration::ZERO,
+                eol: b'\n',
+            },
+            b"ab",
+        );
+        assert!(gap >= delay, "written {gap:?} after the paced byte");
     }
 }

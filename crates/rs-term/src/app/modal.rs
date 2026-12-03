@@ -34,6 +34,14 @@ pub struct ModalBody {
     pub pinned: usize,
 }
 
+/// Ctrl+W: drop the white space before the cursor, then the word before it.
+fn delete_word(input: &mut String) {
+    let kept = input
+        .trim_end()
+        .trim_end_matches(|ch: char| !ch.is_whitespace());
+    input.truncate(kept.len());
+}
+
 impl App {
     pub(super) fn scroll_help(&mut self, up: bool, page: bool) {
         let area = ratatui::layout::Rect::new(0, 0, self.size.0, self.size.1);
@@ -207,18 +215,32 @@ impl App {
                 self.modal_error = None;
             }
             KeyCode::Enter => self.confirm_modal(),
-            KeyCode::Backspace if !ctrl => {
-                self.input.pop();
-                self.filter_changed();
-            }
+            KeyCode::Backspace if !ctrl => self.edit_input(|input| {
+                input.pop();
+            }),
+            KeyCode::Char('u') if ctrl && !alt => self.edit_input(String::clear),
+            KeyCode::Char('w') if ctrl && !alt => self.edit_input(delete_word),
             KeyCode::Up if picker => self.move_picker(-1),
             KeyCode::Down if picker => self.move_picker(1),
-            KeyCode::Char(ch) if !ctrl && !alt => {
-                self.input.push(ch);
-                self.filter_changed();
-            }
+            KeyCode::Char(ch) if !ctrl && !alt => self.edit_input(|input| input.push(ch)),
             _ => {}
         }
+    }
+
+    /// Pasted text goes into the prompt as typed text does, without line
+    /// breaks.
+    pub(super) fn paste_into_input(&mut self, text: &str) {
+        self.edit_input(|input| input.extend(text.chars().filter(|ch| !matches!(ch, '\n' | '\r'))));
+    }
+
+    /// Change the prompt text with `edit`. An offered default (the search
+    /// prompt's last query) is replaced, not edited, by the first change.
+    fn edit_input(&mut self, edit: impl FnOnce(&mut String)) {
+        if std::mem::take(&mut self.search.prefilled) {
+            self.input.clear();
+        }
+        edit(&mut self.input);
+        self.filter_changed();
     }
 
     /// The input text changed. In the picker it is the filter, so the
@@ -247,6 +269,7 @@ impl App {
     pub(super) fn open_text(&mut self, modal: Modal, initial: String) {
         self.modal = Some(modal);
         self.input = initial;
+        self.search.prefilled = false;
         self.modal_error = None;
         self.prefix_armed = false;
         self.help = false;

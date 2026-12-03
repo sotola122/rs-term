@@ -9,16 +9,17 @@
 
 use std::io::BufReader;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::mem;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::traits::Listener as _;
 use interprocess::local_socket::{Listener, Stream};
 
-use super::endpoint::{BindError, Endpoint};
+use super::endpoint::{self, BindError, Claim, Endpoint};
 use super::protocol::{
     parse_request, read_line, write_reply, Action, Matcher, Reply, Request, MAX_LINE, MAX_PAYLOAD,
 };
@@ -32,25 +33,48 @@ const APP_TIMEOUT: Duration = Duration::from_secs(5);
 /// An empty frame `subscribe` sends this often, which also finds a gone client.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// How long dropping a `Host` waits for its threads before it lets them go.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
+const SHUTDOWN_POLL: Duration = Duration::from_millis(2);
 const STOPPED: &str = "endpoint closed or receiving too slowly";
+
+/// Not yet taken by the application thread, nor given up by the client.
+const PENDING: u8 = 0;
+/// The application thread runs it.
+const CLAIMED: u8 = 1;
+/// The client stopped waiting; it never runs.
+const CANCELLED: u8 = 2;
 
 /// A request for the application thread.
 pub struct Job {
     pub action: Action,
     reply: Sender<Reply>,
+    state: Arc<AtomicU8>,
+    deadline: Instant,
 }
 
 impl Job {
-    pub fn answer(self, reply: Reply) {
-        // The client may have given up already.
-        let _ = self.reply.send(reply);
+    /// Answers the client with what `serve` returns for the action, unless
+    /// the client already stopped waiting: then nothing runs, because the
+    /// client was told it failed.
+    pub fn run(self, serve: impl FnOnce(&Action) -> Reply) {
+        let claimed = Instant::now() < self.deadline
+            && self
+                .state
+                .compare_exchange(PENDING, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        if claimed {
+            // The client waits for a claimed job, so it is still there.
+            let _ = self.reply.send(serve(&self.action));
+        }
     }
 }
 
 #[derive(Default)]
 struct HubState {
     closed: bool,
-    waiting: Vec<SyncSender<String>>,
+    next: u64,
+    waiting: Vec<(u64, SyncSender<String>)>,
 }
 
 /// Fans received text out to the clients that wait for it.
@@ -59,19 +83,45 @@ struct Hub {
     state: Mutex<HubState>,
 }
 
+/// A client waiting for text; dropping it unsubscribes, however the request
+/// ends.
+struct Subscription<'a> {
+    hub: &'a Hub,
+    id: u64,
+    text: Receiver<String>,
+}
+
+impl Subscription<'_> {
+    fn recv_timeout(&self, wait: Duration) -> Result<String, RecvTimeoutError> {
+        self.text.recv_timeout(wait)
+    }
+}
+
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        self.hub.lock().waiting.retain(|(id, _)| *id != self.id);
+    }
+}
+
 impl Hub {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
+    fn lock(&self) -> MutexGuard<'_, HubState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Text published from now on. Dropping the receiver unsubscribes.
-    fn subscribe(&self) -> Receiver<String> {
-        let (sender, receiver) = mpsc::sync_channel(CHUNK_QUEUE);
+    /// Text published from now on, until the subscription is dropped.
+    fn subscribe(&self) -> Subscription<'_> {
+        let (sender, text) = mpsc::sync_channel(CHUNK_QUEUE);
         let mut state = self.lock();
+        let id = state.next;
+        state.next += 1;
         if !state.closed {
-            state.waiting.push(sender);
+            state.waiting.push((id, sender));
         }
-        receiver
+        Subscription {
+            hub: self,
+            id,
+            text,
+        }
     }
 
     /// Never blocks: a client that fell `CHUNK_QUEUE` chunks behind or went
@@ -83,7 +133,7 @@ impl Hub {
         let mut state = self.lock();
         state
             .waiting
-            .retain(|sender| sender.try_send(text.to_string()).is_ok());
+            .retain(|(_, sender)| sender.try_send(text.to_string()).is_ok());
     }
 
     fn close(&self) {
@@ -93,10 +143,49 @@ impl Hub {
     }
 }
 
+/// A client's thread and the stream that wakes it.
+struct Client {
+    stream: Arc<Stream>,
+    thread: JoinHandle<()>,
+}
+
 struct Shared {
     hub: Hub,
     jobs: Sender<Job>,
     clients: AtomicUsize,
+    stop: AtomicBool,
+    threads: Mutex<Vec<Client>>,
+}
+
+impl Shared {
+    fn threads(&self) -> MutexGuard<'_, Vec<Client>> {
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes the clients and waits for their threads until `deadline`.
+    fn stop_clients(&self, deadline: Instant) {
+        loop {
+            let mut threads = self.threads();
+            reap(&mut threads);
+            if threads.is_empty() || Instant::now() >= deadline {
+                return;
+            }
+            // A read that starts after an interrupt blocks again, so this
+            // repeats until the thread has seen the stop flag.
+            for client in threads.iter() {
+                endpoint::interrupt(&client.stream);
+            }
+            drop(threads);
+            thread::sleep(SHUTDOWN_POLL);
+        }
+    }
+}
+
+/// Joins the threads that ended.
+fn reap(threads: &mut Vec<Client>) {
+    for client in threads.extract_if(.., |client| client.thread.is_finished()) {
+        let _ = client.thread.join();
+    }
 }
 
 /// One of the `MAX_CLIENTS` places; given back on drop.
@@ -121,34 +210,40 @@ impl Drop for Slot {
 /// A listening endpoint, driven from the application thread.
 pub struct Host {
     endpoint: Endpoint,
+    claim: Claim,
     shared: Arc<Shared>,
     jobs: Receiver<Job>,
-    stop: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
 }
 
 impl Host {
     pub fn start(endpoint: Endpoint) -> Result<Self, BindError> {
-        let listener = endpoint.listen()?;
+        let (listener, claim) = endpoint.listen()?;
         let (jobs_in, jobs) = mpsc::channel();
         let shared = Arc::new(Shared {
             hub: Hub::default(),
             jobs: jobs_in,
             clients: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            threads: Mutex::new(Vec::new()),
         });
-        let stop = Arc::new(AtomicBool::new(false));
         let spawned = thread::Builder::new().name("control-accept".into()).spawn({
-            let (shared, stop) = (shared.clone(), stop.clone());
-            move || accept_loop(listener, shared, stop)
+            let shared = shared.clone();
+            move || accept_loop(listener, &shared)
         });
-        if let Err(error) = spawned {
-            endpoint.remove();
-            return Err(BindError::Io(error));
-        }
+        let accept = match spawned {
+            Ok(accept) => accept,
+            Err(error) => {
+                endpoint.release(&claim);
+                return Err(BindError::Io(error));
+            }
+        };
         Ok(Self {
             endpoint,
+            claim,
             shared,
             jobs,
-            stop,
+            accept: Some(accept),
         })
     }
 
@@ -169,23 +264,38 @@ impl Host {
 }
 
 impl Drop for Host {
+    /// Stops the endpoint: no thread outlives this by more than
+    /// `SHUTDOWN_WAIT`, however idle its client is.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.shared.hub.close();
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        let shared = &self.shared;
+        shared.stop.store(true, Ordering::Release);
+        shared.hub.close();
+        // Requests nobody will answer: dropping them ends their clients' wait.
+        drop(mem::replace(&mut self.jobs, mpsc::channel().1));
         // `accept` blocks, so a connection wakes the thread to see the flag.
         let _ = self.endpoint.connect();
-        self.endpoint.remove();
+        self.endpoint.release(&self.claim);
+        if let Some(accept) = self.accept.take() {
+            while !accept.is_finished() && Instant::now() < deadline {
+                thread::sleep(SHUTDOWN_POLL);
+            }
+            if accept.is_finished() {
+                let _ = accept.join();
+            }
+        }
+        shared.stop_clients(deadline);
     }
 }
 
-fn accept_loop(listener: Listener, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+fn accept_loop(listener: Listener, shared: &Arc<Shared>) {
     loop {
         let accepted = listener.accept();
-        if stop.load(Ordering::Acquire) {
+        if shared.stop.load(Ordering::Acquire) {
             return;
         }
         match accepted {
-            Ok(stream) => spawn_client(stream, &shared),
+            Ok(stream) => spawn_client(stream, shared),
             Err(_) => thread::sleep(ACCEPT_RETRY),
         }
     }
@@ -196,30 +306,38 @@ fn spawn_client(stream: Stream, shared: &Arc<Shared>) {
         let _ = write_reply(&mut &stream, &Reply::err("too many clients"));
         return;
     };
-    let shared = shared.clone();
+    let stream = Arc::new(stream);
     // On failure the closure, and with it the stream and the slot, is dropped.
-    let _ = thread::Builder::new()
-        .name("control-client".into())
-        .spawn(move || {
+    let spawned = thread::Builder::new().name("control-client".into()).spawn({
+        let (stream, shared) = (stream.clone(), shared.clone());
+        move || {
             let _slot = slot;
             serve_client(&stream, &shared);
-        });
+        }
+    });
+    if let Ok(thread) = spawned {
+        let mut threads = shared.threads();
+        reap(&mut threads);
+        threads.push(Client { stream, thread });
+    }
 }
 
 fn serve_client(stream: &Stream, shared: &Shared) {
     let mut reader = BufReader::new(stream);
     let mut writer = stream;
-    loop {
+    while !shared.stop.load(Ordering::Acquire) {
         let line = match read_line(&mut reader, MAX_LINE) {
             Ok(Some(line)) => line,
             Ok(None) => return,
+            // Stopping interrupts the read; there is nobody to tell.
+            Err(_) if shared.stop.load(Ordering::Acquire) => return,
             Err(error) => {
                 let _ = write_reply(&mut writer, &Reply::err(error.to_string()));
                 return;
             }
         };
         let reply = match parse_request(&line) {
-            Ok(Request::Act(action)) => ask_app(&shared.jobs, action),
+            Ok(Request::Act(action)) => ask_app(&shared.jobs, action, APP_TIMEOUT),
             Ok(Request::Read(wait)) => collect(&shared.hub, wait),
             Ok(Request::Expect(wait, text)) => expect(&shared.hub, wait, text),
             Ok(Request::Subscribe) => {
@@ -234,14 +352,34 @@ fn serve_client(stream: &Stream, shared: &Shared) {
     }
 }
 
-fn ask_app(jobs: &Sender<Job>, action: Action) -> Reply {
+/// Hands `action` to the application thread and waits `wait` for the reply.
+/// A request that timed out is cancelled and never runs.
+fn ask_app(jobs: &Sender<Job>, action: Action, wait: Duration) -> Reply {
     let (reply, answer) = mpsc::channel();
-    if jobs.send(Job { action, reply }).is_err() {
+    let state = Arc::new(AtomicU8::new(PENDING));
+    let job = Job {
+        action,
+        reply,
+        state: state.clone(),
+        deadline: Instant::now() + wait,
+    };
+    if jobs.send(job).is_err() {
         return Reply::err(STOPPED);
     }
-    answer
-        .recv_timeout(APP_TIMEOUT)
-        .unwrap_or_else(|_| Reply::err("the terminal did not answer"))
+    match answer.recv_timeout(wait) {
+        Ok(reply) => reply,
+        Err(RecvTimeoutError::Disconnected) => Reply::err(STOPPED),
+        Err(RecvTimeoutError::Timeout) => {
+            let cancelled = state
+                .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+            if cancelled {
+                return Reply::err("the terminal did not answer");
+            }
+            // The application thread started it just now: its reply is due.
+            answer.recv().unwrap_or_else(|_| Reply::err(STOPPED))
+        }
+    }
 }
 
 enum Received {
@@ -250,7 +388,7 @@ enum Received {
     Stopped,
 }
 
-fn receive(text: &Receiver<String>, deadline: Instant) -> Received {
+fn receive(text: &Subscription<'_>, deadline: Instant) -> Received {
     let left = deadline.saturating_duration_since(Instant::now());
     match text.recv_timeout(left) {
         // Under a flood the queue never runs dry; the deadline still holds.
@@ -370,8 +508,7 @@ mod tests {
         let mut chunks = feed.iter().cycle();
         while !client.is_finished() {
             for job in host.take_jobs() {
-                let reply = app(job.action.clone());
-                job.answer(reply);
+                job.run(|action| app(action.clone()));
             }
             if !feed.is_empty() {
                 host.publish(chunks.next().unwrap());
@@ -516,14 +653,14 @@ mod tests {
                 if job.action == Action::Status {
                     held = Some(job);
                 } else {
-                    job.answer(Reply::ok());
+                    job.run(|_| Reply::ok());
                 }
             }
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(send.join().unwrap(), Reply::ok());
         assert!(!status.is_finished());
-        held.unwrap().answer(Reply::Ok("up".into()));
+        held.unwrap().run(|_| Reply::Ok("up".into()));
         assert_eq!(status.join().unwrap(), Reply::Ok("up".into()));
     }
 
@@ -575,5 +712,157 @@ mod tests {
         drop(stale);
         assert_eq!(super::super::endpoint::list_in(&dir.0).unwrap(), ["live"]);
         drop(live);
+    }
+
+    #[test]
+    fn dropping_the_host_ends_idle_waiting_and_subscribed_clients() {
+        use interprocess::local_socket::traits::Stream as _;
+        use std::io::Read;
+
+        let dir = TempDir::new();
+        let host = Host::start(dir.endpoint("a")).unwrap();
+        let connect = |request: Option<&str>| {
+            let stream = host.endpoint().connect().unwrap();
+            stream
+                .set_recv_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            if let Some(request) = request {
+                (&stream)
+                    .write_all(format!("{request}\n").as_bytes())
+                    .unwrap();
+            }
+            stream
+        };
+        let idle = connect(None);
+        let reading = connect(Some("read 3600000"));
+        let subscribed = connect(Some("subscribe"));
+        for _ in 0..1000 {
+            let waiting = host.shared.hub.lock().waiting.len();
+            if waiting == 2 && host.shared.threads().len() == 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(host.shared.threads().len(), 3);
+
+        let started = Instant::now();
+        drop(host);
+        assert!(started.elapsed() < SHUTDOWN_WAIT, "{:?}", started.elapsed());
+
+        // Every connection is closed: the clients read an end or a final frame.
+        for stream in [&idle, &reading, &subscribed] {
+            let mut all = Vec::new();
+            let _ = (&*stream).read_to_end(&mut all);
+            assert!(
+                all.is_empty() || all.starts_with(b"err "),
+                "{:?}",
+                String::from_utf8_lossy(&all)
+            );
+        }
+    }
+
+    #[test]
+    fn read_and_expect_leave_no_subscription_behind_on_a_quiet_port() {
+        let dir = TempDir::new();
+        let host = Host::start(dir.endpoint("a")).unwrap();
+        for _ in 0..3 {
+            assert_eq!(exchange(&host, "read 10", &[], nothing), Reply::ok());
+            assert_eq!(
+                exchange(&host, "expect 10 never", &[], nothing),
+                Reply::err("timeout")
+            );
+        }
+        assert!(host.shared.hub.lock().waiting.is_empty());
+    }
+
+    #[test]
+    fn a_job_that_timed_out_is_never_run() {
+        let (jobs, queue) = mpsc::channel();
+        let reply = ask_app(&jobs, Action::Send("x".into()), Duration::from_millis(30));
+        assert_eq!(reply, Reply::err("the terminal did not answer"));
+        let mut ran = false;
+        queue.try_recv().unwrap().run(|_| {
+            ran = true;
+            Reply::ok()
+        });
+        assert!(!ran);
+    }
+
+    #[test]
+    fn a_job_the_application_started_is_waited_for_past_the_timeout() {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let app = thread::spawn(move || {
+            queue.recv().unwrap().run(|_| {
+                thread::sleep(Duration::from_millis(400));
+                Reply::Ok("done".into())
+            });
+        });
+        let reply = ask_app(&jobs, Action::Status, Duration::from_millis(200));
+        assert_eq!(reply, Reply::Ok("done".into()));
+        app.join().unwrap();
+    }
+
+    #[test]
+    fn the_lock_file_holds_back_a_second_instance_until_it_is_released() {
+        let dir = TempDir::new();
+        let endpoint = dir.endpoint("a");
+        let lock = std::fs::File::create(dir.0.join("a.lock")).unwrap();
+        lock.lock().unwrap();
+        let starter = thread::spawn({
+            let endpoint = endpoint.clone();
+            move || Host::start(endpoint)
+        });
+        thread::sleep(Duration::from_millis(150));
+        assert!(!starter.is_finished(), "bound while the lock was held");
+        assert!(!endpoint.path().exists());
+        drop(lock);
+        let host = starter.join().unwrap().unwrap();
+        assert!(host.endpoint().path().exists());
+    }
+
+    #[test]
+    fn instances_racing_for_a_stale_socket_bind_it_once() {
+        use std::sync::Barrier;
+
+        let dir = TempDir::new();
+        let endpoint = dir.endpoint("a");
+        drop(std::os::unix::net::UnixListener::bind(endpoint.path()).unwrap());
+        let start = Arc::new(Barrier::new(8));
+        let racers: Vec<_> = (0..8)
+            .map(|_| {
+                let (endpoint, start) = (endpoint.clone(), start.clone());
+                thread::spawn(move || {
+                    start.wait();
+                    Host::start(endpoint)
+                })
+            })
+            .collect();
+        let results: Vec<_> = racers.into_iter().map(|r| r.join().unwrap()).collect();
+        let bound = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(
+            bound,
+            1,
+            "{:?}",
+            results.iter().map(|r| r.as_ref().err()).collect::<Vec<_>>()
+        );
+        assert!(results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .all(|error| matches!(error, BindError::InUse)));
+    }
+
+    #[test]
+    fn a_host_removes_only_the_socket_it_bound() {
+        let dir = TempDir::new();
+        let endpoint = dir.endpoint("a");
+        let host = Host::start(endpoint.clone()).unwrap();
+        std::fs::remove_file(endpoint.path()).unwrap();
+        let other = std::os::unix::net::UnixListener::bind(endpoint.path()).unwrap();
+        drop(host);
+        assert!(
+            endpoint.path().exists(),
+            "the other instance's socket was removed"
+        );
+        drop(other);
     }
 }

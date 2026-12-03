@@ -1712,6 +1712,7 @@ dependencies = [
  "rs-term-core",
  "unicode-width",
  "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

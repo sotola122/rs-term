@@ -2,6 +2,7 @@
 
 use std::io::{self, stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::ThreadId;
 
 use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
@@ -43,7 +44,13 @@ impl TermGuard {
         )?;
         // Disambiguated escape codes let the keypad and modified keys come
         // through on terminals that speak the kitty protocol; any other
-        // terminal is left alone.
+        // terminal is left alone. `REPORT_ALL_KEYS_AS_ESCAPE_CODES` would also
+        // tag keypad digits that produce text, but it turns every text key
+        // into a `CSI u` code, and crossterm drops the associated text (it
+        // reads only the key code and, with `REPORT_ALTERNATE_KEYS`, the
+        // shifted code point): Shift, AltGr, dead keys and IME input would
+        // no longer arrive as the typed character. So only the keypad keys
+        // that produce no text (Enter, arrows, ...) are told apart.
         if matches!(supports_keyboard_enhancement(), Ok(true)) {
             KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
             execute!(
@@ -111,10 +118,22 @@ pub fn apply_cursor_style(
     Ok(())
 }
 
+/// Whether a panic on `current` is one on the UI thread `ui`. Only that one
+/// leaves the terminal unusable: a panic on a worker thread is a lost port,
+/// which the UI survives and reports, so the host terminal must stay as it is.
+fn panicked_on_ui_thread(ui: ThreadId, current: ThreadId) -> bool {
+    ui == current
+}
+
+/// Install the panic hook that restores the host terminal. Call it on the UI
+/// thread: that thread is the only one whose panic restores the terminal.
 pub fn install_panic_hook() {
+    let ui = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
+        if panicked_on_ui_thread(ui, std::thread::current().id()) {
+            restore_terminal();
+        }
         previous(info);
     }));
 }
@@ -141,5 +160,15 @@ mod tests {
         apply_cursor_style(&mut out, blinking, &mut sent).unwrap();
         assert!(out.len() > first);
         assert_eq!(sent, blinking);
+    }
+
+    #[test]
+    fn only_a_panic_on_the_ui_thread_restores_the_terminal() {
+        let ui = std::thread::current().id();
+        assert!(panicked_on_ui_thread(ui, ui));
+        let worker = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        assert!(!panicked_on_ui_thread(ui, worker));
     }
 }

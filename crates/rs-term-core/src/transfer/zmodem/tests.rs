@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::frame::*;
 use super::recv::{sanitize_name, Receiver};
-use super::send::Sender;
+use super::send::{Sender, STREAM_SILENCE};
 use super::{abort_sequence, MAX_RETRIES, TIMEOUT};
 use crate::transfer::{Transfer, TransferStatus};
 
@@ -64,7 +64,11 @@ fn write_files(dir: &Path, specs: &[(&str, &[u8])]) -> Vec<PathBuf> {
 
 fn decode(bytes: &[u8]) -> Vec<Event> {
     let mut events = Vec::new();
-    Decoder::new().push(bytes, &mut events);
+    let mut dec = Decoder::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        at += dec.push(&bytes[at..], &mut events);
+    }
     events
 }
 
@@ -85,10 +89,13 @@ fn hex(h: Header) -> Vec<u8> {
 }
 
 fn zfile_frame(name: &str, size: u64) -> Vec<u8> {
+    zfile_info_frame(&format!("{name}\0{size} 0 100644 0 1 {size}\0"))
+}
+
+fn zfile_info_frame(info: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = Encoder::new(false);
     enc.bin_header(&mut out, Header::flags(ZFILE, 1), true);
-    let info = format!("{name}\0{size} 0 100644 0 1 {size}\0");
     enc.subpacket(&mut out, info.as_bytes(), ZCRCW, true);
     out
 }
@@ -832,4 +839,273 @@ fn sender_refuses_bad_input() {
     assert!(Sender::new(Vec::new(), now).is_err());
     assert!(Sender::new(vec![src.path().join("missing")], now).is_err());
     assert!(Sender::new(vec![src.path().to_path_buf()], now).is_err());
+}
+
+// --- Findings from review ---------------------------------------------------
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A receiver that is half way into `x.bin`, announced as `size` bytes.
+fn receiver_with_partial(dest: &TempDir, t0: Instant, size: u64) -> Receiver {
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    receiver.take_output();
+    receiver.feed(&zfile_frame("x.bin", size), t0);
+    receiver.feed(&zdata_frame(0, &[(&[7u8; 5], ZCRCE)]), t0);
+    receiver.take_output();
+    assert_eq!(entries(dest.path()), ["x.bin"]);
+    assert_eq!(receiver.progress().bytes, 5);
+    receiver
+}
+
+#[test]
+fn a_slow_stream_of_zcrcg_subpackets_longer_than_the_timeout_completes() {
+    let dest = TempDir::new("dest");
+    let t0 = Instant::now();
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    receiver.take_output();
+    let data = pattern(600, 11);
+    receiver.feed(&zfile_frame("slow.bin", 600), t0);
+    receiver.take_output();
+
+    let mut enc = Encoder::new(false);
+    let mut head = Vec::new();
+    enc.bin_header(&mut head, Header::pos(ZDATA, 0), true);
+    receiver.feed(&head, t0);
+    let mut now = t0;
+    let chunks: Vec<&[u8]> = data.chunks(100).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        // Each gap is short, the whole stream takes 2.4 timeouts.
+        now += TIMEOUT / 5 * 2;
+        let end = if i + 1 == chunks.len() { ZCRCE } else { ZCRCG };
+        let mut sub = Vec::new();
+        enc.subpacket(&mut sub, chunk, end, true);
+        receiver.feed(&sub, now);
+        assert_eq!(receiver.poll(now), TransferStatus::Running, "chunk {i}");
+        assert!(receiver.take_output().is_empty(), "chunk {i}");
+    }
+    assert!(now - t0 > TIMEOUT * 2);
+    receiver.feed(&bin(Header::pos(ZEOF, 600), true), now);
+    assert_eq!(receiver.poll(now), TransferStatus::Running);
+    assert_eq!(receiver.progress().files_done, 1);
+    same_content(dest.path(), "slow.bin", &data);
+}
+
+#[test]
+fn an_unrepresentable_modification_time_is_skipped() {
+    let dest = TempDir::new("dest");
+    let t0 = Instant::now();
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    receiver.take_output();
+    // u64::MAX seconds, in octal.
+    receiver.feed(
+        &zfile_info_frame("m.bin\x003 1777777777777777777777 100644 0 1 3\0"),
+        t0,
+    );
+    receiver.feed(&zdata_frame(0, &[(b"abc", ZCRCE)]), t0);
+    receiver.feed(&bin(Header::pos(ZEOF, 3), true), t0);
+    assert_eq!(receiver.poll(t0), TransferStatus::Running);
+    assert_eq!(receiver.progress().files_done, 1);
+    same_content(dest.path(), "m.bin", b"abc");
+}
+
+#[test]
+fn a_failed_receive_deletes_the_partial_file() {
+    let t0 = Instant::now();
+
+    let dest = TempDir::new("cancel");
+    let mut receiver = receiver_with_partial(&dest, t0, 10);
+    receiver.cancel();
+    failed_with(receiver.poll(t0), "canceled");
+    assert!(entries(dest.path()).is_empty());
+
+    let dest = TempDir::new("peer");
+    let mut receiver = receiver_with_partial(&dest, t0, 10);
+    receiver.feed(&[CAN; 5], t0);
+    failed_with(receiver.poll(t0), "canceled by the sender");
+    assert!(entries(dest.path()).is_empty());
+
+    let dest = TempDir::new("timeout");
+    let mut receiver = receiver_with_partial(&dest, t0, 10);
+    let mut now = t0;
+    for _ in 0..=MAX_RETRIES {
+        now += TIMEOUT;
+        receiver.poll(now);
+    }
+    failed_with(receiver.poll(now), "timed out");
+    assert!(entries(dest.path()).is_empty());
+
+    let dest = TempDir::new("short");
+    let mut receiver = receiver_with_partial(&dest, t0, 10);
+    receiver.feed(&bin(Header::pos(ZEOF, 5), true), t0);
+    failed_with(receiver.poll(t0), "received 5 of 10 bytes");
+    assert!(entries(dest.path()).is_empty());
+
+    let dest = TempDir::new("fin");
+    let mut receiver = receiver_with_partial(&dest, t0, 10);
+    receiver.feed(&hex(Header::pos(ZFIN, 0)), t0);
+    failed_with(receiver.poll(t0), "stopped inside");
+    assert!(entries(dest.path()).is_empty());
+}
+
+#[test]
+fn a_finished_file_survives_a_later_failure() {
+    let dest = TempDir::new("dest");
+    let t0 = Instant::now();
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    receiver.take_output();
+    receiver.feed(&zfile_frame("a.bin", 3), t0);
+    receiver.feed(&zdata_frame(0, &[(b"abc", ZCRCE)]), t0);
+    receiver.feed(&bin(Header::pos(ZEOF, 3), true), t0);
+    receiver.feed(&zfile_frame("b.bin", 3), t0);
+    receiver.cancel();
+    assert_eq!(entries(dest.path()), ["a.bin"]);
+}
+
+#[test]
+fn data_past_the_announced_size_fails_instead_of_being_written() {
+    let dest = TempDir::new("dest");
+    let t0 = Instant::now();
+    let mut receiver = receiver_with_partial(&dest, t0, 10);
+    receiver.feed(&zdata_frame(5, &[(&[8u8; 6], ZCRCE)]), t0);
+    failed_with(receiver.poll(t0), "more data than announced");
+    assert_eq!(receiver.progress().bytes, 5);
+    assert_eq!(receiver.take_output(), abort_sequence());
+    assert!(entries(dest.path()).is_empty());
+}
+
+#[test]
+fn a_file_over_4_gib_is_refused_on_receive() {
+    let dest = TempDir::new("dest");
+    let t0 = Instant::now();
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    receiver.take_output();
+    receiver.feed(&zfile_frame("huge.bin", u64::from(u32::MAX) + 1), t0);
+    failed_with(receiver.poll(t0), "4 GiB");
+    assert!(entries(dest.path()).is_empty());
+}
+
+#[test]
+fn the_receive_directory_must_exist() {
+    let dest = TempDir::new("dest");
+    let missing = dest.path().join("missing");
+    assert!(Receiver::new(missing.clone(), Instant::now()).is_err());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn a_sender_that_hears_nothing_while_streaming_asks_and_then_fails() {
+    let src = TempDir::new("src");
+    let big = pattern(300_000, 5);
+    let files = write_files(src.path(), &[("f.bin", &big)]);
+    let t0 = Instant::now();
+    let mut sender = Sender::new(files, t0).expect("sender");
+    sender.take_output();
+    sender.feed(&hex(Header::zrinit(CANFDX | CANOVIO | CANFC32, 0)), t0);
+    sender.take_output();
+    sender.feed(&hex(Header::pos(ZRPOS, 0)), t0);
+    assert!(sender.take_output().len() >= 8 * 1024, "streams");
+
+    // Just short of the bound nothing happens; at it the sender asks.
+    assert_eq!(
+        sender.poll(t0 + STREAM_SILENCE - Duration::from_millis(1)),
+        TransferStatus::Running
+    );
+    let mut now = t0 + STREAM_SILENCE;
+    assert_eq!(sender.poll(now), TransferStatus::Running);
+    let mut wire = bin(Header::pos(ZDATA, 0), true);
+    wire.extend_from_slice(&sender.take_output());
+    assert_eq!(
+        decode(&wire).last(),
+        Some(&Event::Data {
+            data: Vec::new(),
+            end: ZCRCW
+        })
+    );
+
+    // The receiver stays silent: every wait repeats, then the transfer fails.
+    let mut status = TransferStatus::Running;
+    for _ in 0..(2 * (MAX_RETRIES + 1)) {
+        if status != TransferStatus::Running {
+            break;
+        }
+        now += STREAM_SILENCE;
+        status = sender.poll(now);
+        sender.take_output();
+    }
+    failed_with(status, "timed out");
+    assert!(now - t0 < STREAM_SILENCE * 2 * (MAX_RETRIES + 1));
+}
+
+#[test]
+fn an_answer_to_the_streaming_query_lets_the_stream_go_on() {
+    let src = TempDir::new("src");
+    let big = pattern(300_000, 5);
+    let files = write_files(src.path(), &[("f.bin", &big)]);
+    let t0 = Instant::now();
+    let mut sender = Sender::new(files, t0).expect("sender");
+    sender.take_output();
+    sender.feed(&hex(Header::zrinit(CANFDX | CANOVIO | CANFC32, 0)), t0);
+    sender.take_output();
+    sender.feed(&hex(Header::pos(ZRPOS, 0)), t0);
+    sender.take_output();
+    let pos = sender.progress().bytes;
+    let now = t0 + STREAM_SILENCE;
+    sender.poll(now);
+    sender.take_output();
+    sender.feed(&hex(Header::pos(ZACK, pos as u32)), now);
+    let more = sender.take_output();
+    assert_eq!(headers(&more)[0], Header::pos(ZDATA, pos as u32));
+    // A full bound of silence is needed again before the next question.
+    assert_eq!(
+        sender.poll(now + STREAM_SILENCE - Duration::from_millis(1)),
+        TransferStatus::Running
+    );
+    assert!(sender.take_output().len() >= 8 * 1024);
+}
+
+#[test]
+fn the_transfer_keeps_only_the_bytes_up_to_its_end() {
+    let dest = TempDir::new("dest");
+    let t0 = Instant::now();
+    let zfin = hex(Header::pos(ZFIN, 0));
+
+    // Receiver: the sender's OO ends it; what follows is the terminal's.
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    let mut wire = zfin.clone();
+    wire.extend_from_slice(b"OOlogin: ");
+    assert_eq!(receiver.feed(&wire, t0), zfin.len() + 2);
+    assert!(matches!(receiver.poll(t0), TransferStatus::Done(_)));
+
+    // The OO may come in a later piece.
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    assert_eq!(receiver.feed(&zfin, t0), zfin.len());
+    assert_eq!(receiver.feed(b"OOprompt", t0), 2);
+    assert!(matches!(receiver.poll(t0), TransferStatus::Done(_)));
+
+    // A cancel from the peer ends it at the fifth CAN.
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    assert_eq!(receiver.feed(b"junk\x18\x18\x18\x18\x18$ ", t0), 9);
+    failed_with(receiver.poll(t0), "canceled by the sender");
+
+    // Sender: the receiver's ZFIN ends it.
+    let src = TempDir::new("src");
+    let mut sender = one_file_sender(&src, t0);
+    sender.take_output();
+    sender.feed(&hex(Header::zrinit(CANFDX | CANOVIO | CANFC32, 0)), t0);
+    sender.feed(&hex(Header::pos(ZSKIP, 0)), t0);
+    sender.take_output();
+    let mut wire = zfin.clone();
+    wire.extend_from_slice(b"$ ");
+    assert_eq!(sender.feed(&wire, t0), zfin.len());
+    assert!(matches!(sender.poll(t0), TransferStatus::Done(_)));
+
+    // Nothing is taken once it is over.
+    assert_eq!(sender.feed(b"$ ", t0), 0);
 }

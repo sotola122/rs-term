@@ -32,7 +32,7 @@ use crate::screen::{
 };
 #[cfg(test)]
 use crate::serial::PortIo;
-use crate::serial::{self, Command, ModemLines, SerialParams, WorkerHandle};
+use crate::serial::{self, Command, ModemLines, Readiness, SerialParams, WorkerHandle};
 use crate::theme::{default_palette, TerminalPalette};
 
 mod input;
@@ -44,7 +44,9 @@ pub use input::{
     encode_key, encode_mouse, focus_report, line_to_viewport, viewport_to_line, Direction, Input,
     KeyInput, KeypadKey, Modifiers, MouseButton, MouseKind, MouseReport,
 };
-use link::{join_bounded, Opener, Recovery, Wait, CLOSE_WAIT, PROBE_EVERY, SHUTDOWN_WAIT};
+use link::{
+    join_bounded, Opener, Recovery, Wait, BLIND_EVERY, CLOSE_WAIT, PROBE_EVERY, SHUTDOWN_WAIT,
+};
 pub use link::{EventRx, IoEvent, Link, OpenedPort, PendingOpen, ReconnectPolicy, WaitReason};
 
 #[derive(Debug, Clone)]
@@ -162,6 +164,11 @@ pub struct Session {
     raw_capture: Option<Vec<u8>>,
     /// The input modem lines last reported by the open port.
     modem: Option<ModemLines>,
+    /// A file transfer owns the transmit side (`reserve_tx`).
+    tx_lease: bool,
+    /// Total bytes handed to the port thread; with `tx_bytes` it gives the
+    /// bytes still in flight.
+    tx_queued: u64,
 }
 
 impl Session {
@@ -199,6 +206,8 @@ impl Session {
             rx_tap: None,
             raw_capture: None,
             modem: None,
+            tx_lease: false,
+            tx_queued: 0,
         }
     }
 
@@ -234,6 +243,63 @@ impl Session {
 
     pub fn tx_bytes(&self) -> u64 {
         self.tx_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Give a file transfer the transmit side of the port. While reserved,
+    /// keys, pastes, paced sends, `Input::Bytes`, break and cancel are
+    /// refused with `LineBusy`, mouse and focus reports and terminal replies
+    /// are dropped, and only `send_reserved` writes. Refused with `LineBusy`
+    /// when it is reserved already or when earlier writes (a paced send, a
+    /// backlog) have not gone out yet: `Input::Cancel` first to drop them.
+    pub fn reserve_tx(&mut self) -> Result<(), SessionError> {
+        if self.tx_lease || self.tx_in_flight() > 0 {
+            return Err(SessionError::LineBusy);
+        }
+        self.tx_lease = true;
+        Ok(())
+    }
+
+    /// Give the transmit side back to the keyboard. Whatever the owner still
+    /// has queued goes out; `cancel_reserved_tx` drops it first.
+    pub fn release_tx(&mut self) {
+        self.tx_lease = false;
+    }
+
+    pub fn tx_reserved(&self) -> bool {
+        self.tx_lease
+    }
+
+    /// Write `bytes` as the owner of the line (like `Input::Bytes`, but
+    /// allowed while reserved).
+    pub fn send_reserved(&mut self, bytes: Vec<u8>) -> Result<(), SessionError> {
+        let mut chunks = Vec::new();
+        push_chunks(&mut chunks, bytes);
+        self.write_chunks(chunks).map(|_| ())
+    }
+
+    /// Drop every byte the port has not written yet, so that what
+    /// `send_reserved` queues next is the next thing on the wire (an abort
+    /// sequence must not wait behind a stale data block).
+    pub fn cancel_reserved_tx(&mut self) -> Result<(), SessionError> {
+        self.cancel_writes()
+    }
+
+    /// Bytes handed to the port thread that it has not written yet.
+    pub fn tx_in_flight(&self) -> usize {
+        self.tx_queued.saturating_sub(self.tx_bytes()) as usize
+    }
+
+    /// The most the owner of the line should keep in flight: about one
+    /// second of the current baud rate (ten bits a byte), at least 1 KiB and
+    /// at most 16 KiB.
+    pub fn tx_window(&self) -> usize {
+        (self.params.baud_rate / 10).clamp(1024, 16 * 1024) as usize
+    }
+
+    /// The line has room for more of the owner's output: fewer than
+    /// `tx_window` bytes are in flight.
+    pub fn tx_has_room(&self) -> bool {
+        self.tx_in_flight() < self.tx_window()
     }
 
     /// Move to `Opening` and return the blocking part.
@@ -313,11 +379,20 @@ impl Session {
     }
 
     /// An open failed. A retry of a waiting session goes back to waiting
-    /// with the new error as its reason and starts the settle time again. A
-    /// first open does the same when auto-reconnect is on (the port may be
-    /// busy or not plugged in yet), else it ends `Disconnected`.
+    /// with the new error as its reason and starts the settle time again;
+    /// but a retry after a loss ends `Lost` when auto-reconnect was turned
+    /// off meanwhile (a retry after `release` keeps waiting). A first open
+    /// waits the same way when auto-reconnect is on (the port may be busy or
+    /// not plugged in yet), else it ends `Disconnected`.
     fn open_failed(&mut self, path: &str, error: PortError) -> OpenError {
         match self.recovery.wait.as_mut() {
+            Some(wait) if !wait.released && !self.recovery.policy.enabled => {
+                self.recovery.wait = None;
+                self.link = Link::Lost {
+                    params: self.params.clone(),
+                    error: error.clone(),
+                };
+            }
             Some(wait) => {
                 let started = wait.attempt.take().unwrap_or_else(Instant::now);
                 wait.free_since = None;
@@ -464,6 +539,19 @@ impl Session {
             raw.extend_from_slice(bytes);
             return;
         }
+        self.show_rx(bytes);
+    }
+
+    /// Received bytes that a transfer took from the line but did not use
+    /// (what follows its last frame): the terminal gets them now, as if they
+    /// had arrived after the transfer. They were counted and binary-logged
+    /// when they arrived, so neither happens again. Call it after
+    /// `set_raw_capture(false)`.
+    pub fn apply_rx_remainder(&mut self, bytes: &[u8]) {
+        self.show_rx(bytes);
+    }
+
+    fn show_rx(&mut self, bytes: &[u8]) {
         let mut outcome = self.screen.apply_bytes(bytes);
         self.device.absorb(&mut outcome);
         self.log.record_text(&outcome.text);
@@ -490,6 +578,9 @@ impl Session {
             match self.queue_bytes(reply) {
                 Ok(()) => {}
                 Err(SessionError::NotOpen) if quiet_closed => {}
+                // A transfer owns the line: a device query that reaches the
+                // terminal now goes unanswered.
+                Err(SessionError::LineBusy) => {}
                 Err(error) => self.note = Some(Message::error(error.to_string())),
             }
         }
@@ -503,17 +594,24 @@ impl Session {
         self.send_text(text)
     }
 
+    /// While a transfer owns the line (`reserve_tx`) every sending input is
+    /// refused with `LineBusy`; mouse and focus reports, which nobody asked
+    /// for by hand, are dropped silently.
     pub fn apply_input(&mut self, input: Input) -> Result<(), SessionError> {
         match input {
+            Input::Mouse(_) | Input::Focus(_) if self.tx_lease => Ok(()),
             Input::Key(key) => self.send_key(key),
             Input::Mouse(report) => self.send_mouse(report),
             Input::Focus(gained) => self.send_focus(gained),
             Input::Text(text) => self.send_text(&text).map(|_| ()),
             Input::Bytes(bytes) => self.queue_bytes(bytes),
-            Input::Break { hold } => self.send_command(Command::Break { hold }),
+            Input::Break { hold } => {
+                self.ensure_tx_free()?;
+                self.send_command(Command::Break { hold })
+            }
             Input::Cancel => {
-                let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-                self.send_command(Command::Cancel { generation })
+                self.ensure_tx_free()?;
+                self.cancel_writes()
             }
         }
     }
@@ -535,6 +633,9 @@ impl Session {
     }
 
     pub fn note_command_failed(&mut self, error: PortError) {
+        // The port thread dropped what it had waiting (a failed or timed-out
+        // write), so nothing is in flight any more.
+        self.tx_queued = self.tx_bytes();
         self.note = Some(Message::error(error.to_string()));
     }
 
@@ -582,15 +683,22 @@ impl Session {
     }
 
     /// Turn auto-reconnect on or off. Turning it off makes a session that
-    /// waits after a loss `Lost` again; turning it on makes a `Lost` one
-    /// wait. A session waiting because of `release` is not affected.
+    /// waits after a loss `Lost` again, and stops a retry in flight from
+    /// waiting again when it fails (`open_failed`); turning it on makes a
+    /// `Lost` one wait. A session waiting because of `release` is not
+    /// affected, nor is a failed retry of one.
     pub fn set_reconnect(&mut self, policy: ReconnectPolicy) {
         self.recovery.policy = policy;
+        let after_loss = self
+            .recovery
+            .wait
+            .as_ref()
+            .is_some_and(|wait| !wait.released);
         match self.link.clone() {
             Link::Waiting {
                 params,
                 reason: WaitReason::Lost(error),
-            } if !policy.enabled => {
+            } if !policy.enabled && after_loss => {
                 self.recovery.wait = None;
                 self.link = Link::Lost { params, error };
             }
@@ -637,6 +745,7 @@ impl Session {
         settle: Duration,
         next_try: Instant,
     ) {
+        let released = matches!(reason, WaitReason::Released);
         self.link = Link::Waiting { params, reason };
         self.recovery.wait = Some(Wait {
             settle,
@@ -644,6 +753,8 @@ impl Session {
             next_probe: Instant::now(),
             free_since: None,
             attempt: None,
+            next_blind: Instant::now(),
+            released,
         });
     }
 
@@ -652,7 +763,9 @@ impl Session {
     /// `finish_connect`. The attempt is due when the retry interval has
     /// passed, the device exists, no other process holds it, and (after
     /// `release`) it has been free for the settle time. A port that cannot
-    /// be inspected counts as free; opening it then fails if it is held.
+    /// be inspected counts as free; opening it then fails if it is held. A
+    /// device that cannot be told to be there (the OS listing failed or does
+    /// not name it yet) is tried every `BLIND_EVERY`: the open decides.
     pub fn due_reopen(&mut self, now: Instant) -> Option<PendingOpen> {
         self.due_reopen_with(now, Box::new(serial::open_port))
     }
@@ -666,9 +779,14 @@ impl Session {
             return None;
         }
         wait.next_probe = now + PROBE_EVERY;
-        if !(self.recovery.probe)(&params.path) {
-            wait.free_since = None;
-            return None;
+        match (self.recovery.probe)(&params.path) {
+            Readiness::NotReady => {
+                wait.free_since = None;
+                return None;
+            }
+            Readiness::Unsure if now < wait.next_blind => return None,
+            Readiness::Unsure => wait.next_blind = now + BLIND_EVERY,
+            Readiness::Ready => {}
         }
         let free_since = *wait.free_since.get_or_insert(now);
         if now < wait.next_try || now.saturating_duration_since(free_since) < wait.settle {
@@ -719,6 +837,7 @@ impl Session {
         char_delay: Duration,
         line_delay: Duration,
     ) -> Result<usize, SessionError> {
+        self.ensure_tx_free()?;
         if !matches!(self.link, Link::Open { .. }) {
             return Err(SessionError::NotOpen);
         }
@@ -747,6 +866,7 @@ impl Session {
             line_delay,
             eol,
         })?;
+        self.note_queued(queued);
         Ok(queued)
     }
 
@@ -1012,8 +1132,16 @@ impl Session {
     }
 
     /// One `Input` is one command, so it is queued whole or not at all
-    /// (review N4).
+    /// (review N4). Refused while a transfer owns the line.
     fn queue_chunks(&mut self, chunks: Vec<Vec<u8>>) -> Result<usize, SessionError> {
+        self.ensure_tx_free()?;
+        self.write_chunks(chunks)
+    }
+
+    /// `queue_chunks` without the reservation check: what the owner of the
+    /// line (`send_reserved`) and everyone else once the line is free go
+    /// through.
+    fn write_chunks(&mut self, chunks: Vec<Vec<u8>>) -> Result<usize, SessionError> {
         if !matches!(self.link, Link::Open { .. }) {
             return Err(SessionError::NotOpen);
         }
@@ -1027,7 +1155,30 @@ impl Session {
         let generation = self.generation.load(Ordering::Relaxed);
         let queued = bytes.len();
         self.send_command(Command::Write { generation, bytes })?;
+        self.note_queued(queued);
         Ok(queued)
+    }
+
+    fn ensure_tx_free(&self) -> Result<(), SessionError> {
+        if self.tx_lease {
+            Err(SessionError::LineBusy)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Count `bytes` as handed to the port thread. A total that the port
+    /// has already passed (a drop the thread did not report) starts over
+    /// from what it has written.
+    fn note_queued(&mut self, bytes: usize) {
+        self.tx_queued = self.tx_queued.max(self.tx_bytes()) + bytes as u64;
+    }
+
+    /// Drop everything the port thread has not written yet.
+    fn cancel_writes(&mut self) -> Result<(), SessionError> {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.tx_queued = self.tx_bytes();
+        self.send_command(Command::Cancel { generation })
     }
 
     fn send_command(&mut self, command: Command) -> Result<(), SessionError> {
@@ -1042,6 +1193,7 @@ impl Session {
     /// returns; `tick` joins it. Commands held back for it are dropped.
     fn stop_worker(&mut self) {
         self.modem = None;
+        self.tx_queued = self.tx_bytes();
         let Some(worker) = self.worker.take() else {
             return;
         };

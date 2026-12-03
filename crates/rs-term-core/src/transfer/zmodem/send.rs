@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::frame::{
     crc32_update, Decoder, Encoder, Event, Header, CANFC32, CANFDX, CANOVIO, ESCCTL, ZABORT, ZACK,
@@ -21,6 +21,9 @@ const BURST: usize = 8 * 1024;
 const QUERY_EVERY: u32 = 16;
 /// ZRPOS to the same position this often in a row ends the transfer.
 const MAX_SAME_RPOS: u32 = 10;
+/// While streaming, this long without a header from the receiver makes the
+/// sender ask for an acknowledgement.
+pub(super) const STREAM_SILENCE: Duration = Duration::from_secs(30);
 /// ZFILE conversion option: binary.
 const ZCBIN: u8 = 1;
 
@@ -380,6 +383,25 @@ impl Sender {
         }
     }
 
+    /// Streaming and the receiver has not been heard for `STREAM_SILENCE`:
+    /// end the frame with an empty ZCRCW, which it must acknowledge. The
+    /// repeats of this share the retries of every other wait.
+    fn on_silence(&mut self) {
+        self.since = self.now;
+        self.retries += 1;
+        if self.retries > MAX_RETRIES {
+            return self.fail("timed out", true);
+        }
+        let wide = self.caps.crc32;
+        if self.need_zdata {
+            let h = Header::pos(ZDATA, self.pos as u32);
+            self.enc.bin_header(&mut self.out, h, wide);
+        }
+        self.enc.subpacket(&mut self.out, &[], ZCRCW, wide);
+        self.phase = Phase::WaitAck;
+        self.need_zdata = true;
+    }
+
     /// Reads up to one block at the current position.
     fn read_block(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let Some(file) = self.file.as_mut() else {
@@ -465,25 +487,36 @@ impl Sender {
 }
 
 impl Transfer for Sender {
-    fn feed(&mut self, bytes: &[u8], now: Instant) {
+    fn feed(&mut self, bytes: &[u8], now: Instant) -> usize {
         self.now = now;
-        let mut events = Vec::new();
-        self.dec.push(bytes, &mut events);
-        for event in events {
-            if self.status.is_some() {
-                break;
-            }
-            self.on_event(event);
+        if self.status.is_some() {
+            return 0;
         }
+        let mut events = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            at += self.dec.push(&bytes[at..], &mut events);
+            for event in events.drain(..) {
+                self.on_event(event);
+                if self.status.is_some() {
+                    return at;
+                }
+            }
+        }
+        at
     }
 
     fn poll(&mut self, now: Instant) -> TransferStatus {
         self.now = now;
-        if self.status.is_none()
-            && self.phase != Phase::Stream
-            && now.saturating_duration_since(self.since) >= TIMEOUT
-        {
-            self.on_timeout();
+        if self.status.is_none() {
+            let idle = now.saturating_duration_since(self.since);
+            if self.phase == Phase::Stream {
+                if idle >= STREAM_SILENCE {
+                    self.on_silence();
+                }
+            } else if idle >= TIMEOUT {
+                self.on_timeout();
+            }
         }
         self.status.clone().unwrap_or(TransferStatus::Running)
     }

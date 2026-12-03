@@ -6,13 +6,19 @@ use std::time::{Duration, Instant};
 use futures_channel::mpsc::{Receiver, UnboundedReceiver};
 
 use crate::error::PortError;
-use crate::serial::{self, ModemLines, PortIo, SerialParams};
-/// Probe of a device: present and not held by another process.
-pub(super) type Probe = Box<dyn Fn(&str) -> bool + Send>;
+use crate::serial::{self, ModemLines, PortIo, Readiness, SerialParams};
+/// Probe of a device: present and not held by another process, or neither
+/// known.
+pub(super) type Probe = Box<dyn Fn(&str) -> Readiness + Send>;
 
 /// How often a waiting session looks at the device. Scanning `/proc` is not
 /// free, so this is slower than the UI's polling.
 pub(super) const PROBE_EVERY: Duration = Duration::from_millis(500);
+
+/// How often a device that cannot be probed (`Readiness::Unsure`) is tried
+/// anyway. A listing that lags behind a freshly plugged adapter, or fails,
+/// must not keep the port closed for good.
+pub(super) const BLIND_EVERY: Duration = Duration::from_secs(5);
 
 /// Whether and how a session reopens its port after it is lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +62,12 @@ pub(super) struct Wait {
     /// When the attempt that is running began (`Link::Opening`); a failure
     /// returns to waiting and the next one is due an interval after this.
     pub attempt: Option<Instant>,
+    /// Not before this time is the port opened on a probe that cannot tell
+    /// whether the device is there (`Readiness::Unsure`).
+    pub next_blind: Instant,
+    /// The wait began with `Session::release`, not with a loss: turning
+    /// auto-reconnect off ends a wait that came from a loss only.
+    pub released: bool,
 }
 
 /// Reconnect and hand-over state of a session.

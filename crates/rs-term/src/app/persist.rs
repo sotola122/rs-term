@@ -136,6 +136,9 @@ mod tests {
         assert_eq!(saved.serial.flow, Flow::XonXoff);
         assert!(saved.serial.dtr && saved.serial.rts);
         assert_eq!(saved.encoding, SessionEncoding::ShiftJis);
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("session = \"shift_jis\""));
         assert_eq!(saved.newline.receive, ReceiveNewline::Lf);
         assert_eq!(saved.newline.transmit, TransmitNewline::CrLf);
         assert!(saved.terminal.local_echo);

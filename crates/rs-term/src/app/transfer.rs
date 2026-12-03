@@ -2,12 +2,12 @@
 //! the running transfer that owns the line.
 
 use std::path::{PathBuf, MAIN_SEPARATOR};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use rs_term_core::{
-    start, Input, Link, Message, Protocol, Severity, Transfer, TransferJob, TransferProgress,
-    TransferStatus,
+    start, Link, Message, Protocol, SessionError, Severity, Transfer, TransferJob,
+    TransferProgress, TransferStatus,
 };
 
 use crate::keys::{self, Action, Command, Focus};
@@ -39,6 +39,9 @@ struct Active {
     /// What the status line shows.
     progress: TransferProgress,
     cancelled: bool,
+    /// The transfer has ended and the line is kept until its last bytes have
+    /// left the port or this time has passed.
+    closing: Option<Instant>,
 }
 
 impl App {
@@ -72,7 +75,9 @@ impl App {
     pub(super) fn begin_stub_transfer(&mut self) {
         struct Stub;
         impl Transfer for Stub {
-            fn feed(&mut self, _: &[u8], _: Instant) {}
+            fn feed(&mut self, bytes: &[u8], _: Instant) -> usize {
+                bytes.len()
+            }
             fn poll(&mut self, _: Instant) -> TransferStatus {
                 TransferStatus::Running
             }
@@ -85,12 +90,14 @@ impl App {
             fn cancel(&mut self) {}
         }
         self.session.set_raw_capture(true);
+        let _ = self.session.reserve_tx();
         self.transfer.active = Some(Active {
             transfer: Box::new(Stub),
             protocol: Protocol::Xmodem,
             receive: false,
             progress: TransferProgress::default(),
             cancelled: false,
+            closing: None,
         });
     }
 
@@ -188,12 +195,25 @@ impl App {
                 return;
             }
         };
+        if let Err(error) = self.session.reserve_tx() {
+            self.modal_error = Some(match error {
+                SessionError::LineBusy => {
+                    "The line is busy: an earlier send is still going out; try again when it is done"
+                        .into()
+                }
+                other => other.to_string(),
+            });
+            return;
+        }
         match start(self.chosen(), job, Instant::now()) {
             Ok(transfer) => {
                 self.close_modal();
                 self.begin_transfer(transfer);
             }
-            Err(error) => self.modal_error = Some(error),
+            Err(error) => {
+                self.session.release_tx();
+                self.modal_error = Some(error);
+            }
         }
     }
 
@@ -230,37 +250,91 @@ impl App {
             protocol: self.chosen(),
             receive: self.transfer.receive,
             cancelled: false,
+            closing: None,
         });
         // The receiver's first start character goes out now.
         self.transfer_tick();
     }
 
-    /// Stops the running transfer: its cancel sequence goes to the port and
-    /// the next tick ends it.
+    /// Stops the running transfer. What the port had not written yet is
+    /// dropped, so the protocol's cancel sequence is the next thing on the
+    /// wire, and the next tick ends the transfer; the line is released once
+    /// the sequence has left the port (`end_transfer`).
     pub(super) fn cancel_transfer(&mut self) {
-        if let Some(active) = self.transfer.active.as_mut() {
-            active.cancelled = true;
-            active.transfer.cancel();
+        let Some(active) = self.transfer.active.as_mut() else {
+            return;
+        };
+        if active.closing.is_some() {
+            return;
+        }
+        active.cancelled = true;
+        let _ = self.session.cancel_reserved_tx();
+        // Output the transfer has not handed over is as stale as what was queued.
+        let _ = active.transfer.take_output();
+        active.transfer.cancel();
+        let abort = active.transfer.take_output();
+        if !abort.is_empty() {
+            // A port that is gone is found by the tick.
+            let _ = self.session.send_reserved(abort);
         }
         self.transfer_tick();
     }
 
+    /// The quit path: cancels the transfer and waits (bounded by
+    /// `drain_wait`) for its cancel sequence to leave the port, so the other
+    /// side is not left mid-transfer.
+    pub(super) fn shutdown_transfer(&mut self) {
+        self.cancel_transfer();
+        if self
+            .transfer
+            .active
+            .as_ref()
+            .is_some_and(|active| active.closing.is_none())
+        {
+            self.end_transfer(Err("Shutting down".into()));
+        }
+        while self.transfer.active.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+            self.transfer_tick();
+        }
+    }
+
     /// Runs the active transfer, if any, once per loop. True when the screen
     /// should be redrawn.
+    ///
+    /// Backpressure: the transfer's output is only pulled while fewer than
+    /// `Session::tx_window` bytes (about one second of data at the current
+    /// baud rate) wait for the port. Without that a protocol that produces
+    /// data whenever it is asked (ZMODEM) would queue seconds or minutes of
+    /// data on a slow line, and its timers (acknowledgement waits, retries)
+    /// would run against data that has not even left this computer. Output
+    /// comes in pieces of the protocol's size, so a piece may take the queue
+    /// past the window once. The last output of a finished transfer is
+    /// always taken.
     pub(super) fn transfer_tick(&mut self) -> bool {
         let Some(active) = self.transfer.active.as_mut() else {
             return false;
         };
+        if let Some(deadline) = active.closing {
+            return self.finish_closing(deadline);
+        }
         if !matches!(self.session.link(), Link::Open { .. }) {
             return self.abort_transfer("Port lost");
         }
         let now = Instant::now();
         let received = self.session.take_raw_rx();
-        if !received.is_empty() {
-            active.transfer.feed(&received, now);
-        }
+        let taken = if received.is_empty() {
+            0
+        } else {
+            active.transfer.feed(&received, now)
+        };
         let status = active.transfer.poll(now);
-        let output = active.transfer.take_output();
+        let ended = !matches!(status, TransferStatus::Running);
+        let output = if ended || self.session.tx_has_room() {
+            active.transfer.take_output()
+        } else {
+            Vec::new()
+        };
         let mut redraw = false;
         if !received.is_empty() || !output.is_empty() {
             let progress = active.transfer.progress();
@@ -268,15 +342,21 @@ impl App {
             active.progress = progress;
         }
         if !output.is_empty() {
-            if let Err(error) = self.session.apply_input(Input::Bytes(output)) {
+            if let Err(error) = self.session.send_reserved(output) {
                 return self.abort_transfer(&format!("Cannot write to the port: {error}"));
             }
         }
-        match status {
-            TransferStatus::Running => redraw,
-            TransferStatus::Done(text) => self.end_transfer(Ok(text)),
-            TransferStatus::Failed(text) => self.end_transfer(Err(text)),
+        let result = match status {
+            TransferStatus::Running => return redraw,
+            TransferStatus::Done(text) => Ok(text),
+            TransferStatus::Failed(text) => Err(text),
+        };
+        let redraw = self.end_transfer(result);
+        // What follows the transfer's last frame belongs to the terminal.
+        if taken < received.len() {
+            self.session.apply_rx_remainder(&received[taken..]);
         }
+        redraw
     }
 
     /// Ends the transfer because the app cannot go on with it.
@@ -287,8 +367,12 @@ impl App {
         self.end_transfer(Err(reason.into()))
     }
 
+    /// The transfer is over: the message is shown and the terminal gets the
+    /// received bytes again. The line stays reserved until what is still
+    /// queued for the port (a cancel sequence, a last acknowledgement) has
+    /// been written, or `drain_wait` has passed.
     fn end_transfer(&mut self, result: Result<String, String>) -> bool {
-        let Some(active) = self.transfer.active.take() else {
+        let Some(active) = self.transfer.active.as_mut() else {
             return false;
         };
         self.session.set_raw_capture(false);
@@ -298,6 +382,30 @@ impl App {
             Err(text) => Message::error(format!("Transfer failed: {text}")),
         };
         self.session.set_message(message);
+        let in_flight = self.session.tx_in_flight();
+        if in_flight > 0 && matches!(self.session.link(), Link::Open { .. }) {
+            let wait = drain_wait(in_flight, self.session.params().baud_rate);
+            active.closing = Some(Instant::now() + wait);
+        } else {
+            self.transfer.active = None;
+            self.session.release_tx();
+        }
+        true
+    }
+
+    /// Waits for the last bytes to leave the port, then lets go of the line;
+    /// at the deadline what is left is dropped.
+    fn finish_closing(&mut self, deadline: Instant) -> bool {
+        let open = matches!(self.session.link(), Link::Open { .. });
+        let drained = !open || self.session.tx_in_flight() == 0;
+        if !drained && Instant::now() < deadline {
+            return false;
+        }
+        if !drained {
+            let _ = self.session.cancel_reserved_tx();
+        }
+        self.transfer.active = None;
+        self.session.release_tx();
         true
     }
 
@@ -332,10 +440,23 @@ impl App {
 
     /// The status-line text of the running transfer.
     pub(super) fn transfer_message(&self) -> Option<(Severity, String)> {
-        let active = self.transfer.active.as_ref()?;
+        let active = self
+            .transfer
+            .active
+            .as_ref()
+            .filter(|active| active.closing.is_none())?;
         let text = progress_text(active.protocol, active.receive, &active.progress);
         Some((Severity::Info, text))
     }
+}
+
+/// How long the last bytes of a transfer get to leave the port: twice their
+/// time on the wire (ten bits a byte) plus a quarter second, at most three
+/// seconds. A port that holds the line (flow control) does not keep the
+/// program waiting longer.
+fn drain_wait(bytes: usize, baud: u32) -> Duration {
+    let wire = bytes as f64 * 10.0 / f64::from(baud.max(1));
+    Duration::from_secs_f64(wire * 2.0 + 0.25).min(Duration::from_secs(3))
 }
 
 pub(super) fn protocol_name(protocol: Protocol) -> &'static str {
@@ -475,5 +596,24 @@ mod tests {
         assert_eq!(one_path("my file.bin").unwrap(), "my file.bin");
         assert_eq!(one_path("\"my file.bin\"").unwrap(), "my file.bin");
         assert!(one_path("\"a\" \"b\"").is_err());
+    }
+
+    #[test]
+    fn the_last_bytes_get_twice_their_wire_time_but_never_more_than_three_seconds() {
+        assert_eq!(drain_wait(0, 115_200), Duration::from_millis(250));
+        // 960 bytes at 9600 baud take one second.
+        assert_eq!(drain_wait(960, 9_600), Duration::from_millis(2250));
+        assert_eq!(drain_wait(16 * 1024, 300), Duration::from_secs(3));
+        assert_eq!(drain_wait(10, 0), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_transfer_reserves_the_line_until_it_ends() {
+        let mut app = App::with_settings(crate::cli::Cli::default(), Default::default(), None);
+        app.begin_stub_transfer();
+        assert!(app.session.tx_reserved());
+        app.end_stub_transfer();
+        assert!(!app.transfer_active());
+        assert!(!app.session.tx_reserved());
     }
 }
