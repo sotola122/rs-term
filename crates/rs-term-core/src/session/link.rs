@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use futures_channel::mpsc::{Receiver, UnboundedReceiver};
 
 use crate::error::PortError;
-use crate::serial::{self, PortIo, SerialParams};
+use crate::serial::{self, ModemLines, PortIo, SerialParams};
 /// Probe of a device: present and not held by another process.
 pub(super) type Probe = Box<dyn Fn(&str) -> bool + Send>;
 
@@ -161,6 +161,8 @@ pub enum IoEvent {
     /// The port refused a parameter change. The session reverts its
     /// parameters to the values that were in effect before.
     ApplyFailed(PortError),
+    /// The input modem lines changed (and once after the port opened).
+    ModemLines(ModemLines),
 }
 
 /// A port open that has been started on the UI thread. `open` blocks and

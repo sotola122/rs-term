@@ -8,6 +8,7 @@
 mod color;
 mod modes;
 mod reply;
+mod search;
 #[cfg(test)]
 mod tests;
 mod width;
@@ -35,6 +36,7 @@ pub use color::{AnsiName, CellColor, Rgb};
 pub use modes::{MouseEncoding, MouseMode, TermModes};
 pub use reply::DeviceEvents;
 use reply::{Events, ReplyListener};
+pub use search::SearchStatus;
 #[cfg(test)]
 use width::is_ambiguous_wide;
 use width::put_char;
@@ -50,6 +52,17 @@ pub struct CellFlags {
     pub strike: bool,
 }
 
+/// How a search marks a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Highlight {
+    #[default]
+    None,
+    /// Part of a match.
+    Match,
+    /// Part of the current match.
+    Current,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenCell {
     pub text: String,
@@ -58,6 +71,22 @@ pub struct ScreenCell {
     pub bg: CellColor,
     pub flags: CellFlags,
     pub selected: bool,
+    pub highlight: Highlight,
+}
+
+impl ScreenCell {
+    /// An empty cell, to be filled by `Screen::snapshot_into`.
+    fn blank() -> Self {
+        Self {
+            text: String::new(),
+            width: 1,
+            fg: CellColor::Named(AnsiName::Foreground),
+            bg: CellColor::Named(AnsiName::Background),
+            flags: CellFlags::default(),
+            selected: false,
+            highlight: Highlight::None,
+        }
+    }
 }
 
 /// The cursor shape an application selected (DECSCUSR).
@@ -69,7 +98,7 @@ pub enum CursorKind {
     Beam,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScreenCursor {
     pub line: i32,
     pub column: usize,
@@ -78,7 +107,7 @@ pub struct ScreenCursor {
     pub blinking: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScreenSnapshot {
     pub columns: usize,
     pub rows: usize,
@@ -95,6 +124,14 @@ pub struct ScreenSnapshot {
     /// The cursor color when the remote changed it (OSC 12).
     pub cursor_color: Option<Rgb>,
     pub cursor: ScreenCursor,
+}
+
+/// The viewport's size and how far it is scrolled back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewport {
+    pub columns: usize,
+    pub rows: usize,
+    pub display_offset: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +339,10 @@ pub(crate) struct Screen {
     columns: usize,
     rows: usize,
     wide: bool,
+    search: Option<search::SearchState>,
+    /// Counts the calls that change the grid, so a search knows its matches
+    /// are stale.
+    content_gen: u64,
 }
 
 impl Screen {
@@ -345,6 +386,8 @@ impl Screen {
             columns,
             rows,
             wide,
+            search: None,
+            content_gen: 0,
         }
     }
 
@@ -385,6 +428,7 @@ impl Screen {
     }
 
     fn feed_converted(&mut self, converted: &[u8]) -> ApplyOutcome {
+        self.content_gen += 1;
         let mut text = Vec::new();
         let mut handler = Logged {
             term: &mut self.term,
@@ -408,12 +452,14 @@ impl Screen {
 
     /// Local echo. This does not touch the receive codec or the text log.
     pub(crate) fn echo_text(&mut self, text: &str) {
+        self.content_gen += 1;
         for ch in text.chars() {
             put_char(&mut self.term, ch, self.wide);
         }
     }
 
     pub(crate) fn echo_newline(&mut self) {
+        self.content_gen += 1;
         self.term.carriage_return();
         self.term.linefeed();
     }
@@ -424,6 +470,7 @@ impl Screen {
         if columns == self.columns && rows == self.rows {
             return;
         }
+        self.content_gen += 1;
         self.columns = columns;
         self.rows = rows;
         self.term.resize(Size {
@@ -483,17 +530,30 @@ impl Screen {
     }
 
     pub(crate) fn snapshot(&self) -> ScreenSnapshot {
+        let mut snapshot = ScreenSnapshot::default();
+        self.snapshot_into(&mut snapshot);
+        snapshot
+    }
+
+    /// Fill `out` with the viewport. The cells (and their text) of an earlier
+    /// fill are reused, so a steady-size screen allocates nothing.
+    pub(crate) fn snapshot_into(&self, out: &mut ScreenSnapshot) {
         let content = self.term.renderable_content();
         let colors = content.colors;
-        let mut cells = Vec::new();
+        let mut used = 0;
         for indexed in content.display_iter {
             let cell = indexed.cell;
-            let mut text = String::new();
-            text.push(cell.c);
-            if let Some(extra) = cell.zerowidth() {
-                text.extend(extra.iter().copied());
+            if used == out.cells.len() {
+                out.cells.push(ScreenCell::blank());
             }
-            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+            let slot = &mut out.cells[used];
+            used += 1;
+            slot.text.clear();
+            slot.text.push(cell.c);
+            if let Some(extra) = cell.zerowidth() {
+                slot.text.extend(extra.iter().copied());
+            }
+            slot.width = if cell.flags.contains(Flags::WIDE_CHAR) {
                 2
             } else if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                 || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
@@ -502,50 +562,53 @@ impl Screen {
             } else {
                 1
             };
-            let selected = content
+            slot.selected = content
                 .selection
                 .as_ref()
                 .is_some_and(|range| range.contains(indexed.point));
-            cells.push(ScreenCell {
-                text,
-                width,
-                fg: map_color(cell.fg, colors),
-                bg: map_color(cell.bg, colors),
-                flags: CellFlags {
-                    inverse: cell.flags.contains(Flags::INVERSE),
-                    bold: cell.flags.contains(Flags::BOLD),
-                    italic: cell.flags.contains(Flags::ITALIC),
-                    dim: cell.flags.contains(Flags::DIM),
-                    underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
-                    strike: cell.flags.contains(Flags::STRIKEOUT),
-                },
-                selected,
-            });
+            slot.highlight = Highlight::None;
+            slot.fg = map_color(cell.fg, colors);
+            slot.bg = map_color(cell.bg, colors);
+            slot.flags = CellFlags {
+                inverse: cell.flags.contains(Flags::INVERSE),
+                bold: cell.flags.contains(Flags::BOLD),
+                italic: cell.flags.contains(Flags::ITALIC),
+                dim: cell.flags.contains(Flags::DIM),
+                underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                strike: cell.flags.contains(Flags::STRIKEOUT),
+            };
         }
-        let color_overrides = (0..COUNT)
-            .map(|index| colors[index].map(Rgb::from))
-            .collect();
+        out.cells.truncate(used);
+        self.mark_matches(&mut out.cells);
+        out.color_overrides.clear();
+        out.color_overrides
+            .extend((0..COUNT).map(|index| colors[index].map(Rgb::from)));
         let style = self.term.cursor_style();
-        ScreenSnapshot {
+        out.columns = self.columns;
+        out.rows = self.rows;
+        out.display_offset = content.display_offset;
+        out.default_fg = colors[NamedColor::Foreground].map(Rgb::from);
+        out.default_bg = colors[NamedColor::Background].map(Rgb::from);
+        out.cursor_color = colors[NamedColor::Cursor].map(Rgb::from);
+        out.cursor = ScreenCursor {
+            line: content.cursor.point.line.0,
+            column: content.cursor.point.column.0,
+            visible: content.cursor.shape != CursorShape::Hidden,
+            shape: match style.shape {
+                CursorShape::Underline => CursorKind::Underline,
+                CursorShape::Beam => CursorKind::Beam,
+                _ => CursorKind::Block,
+            },
+            blinking: style.blinking,
+        };
+    }
+
+    /// The viewport's size and scroll position, without building a snapshot.
+    pub(crate) fn viewport(&self) -> Viewport {
+        Viewport {
             columns: self.columns,
             rows: self.rows,
-            display_offset: content.display_offset,
-            cells,
-            color_overrides,
-            default_fg: colors[NamedColor::Foreground].map(Rgb::from),
-            default_bg: colors[NamedColor::Background].map(Rgb::from),
-            cursor_color: colors[NamedColor::Cursor].map(Rgb::from),
-            cursor: ScreenCursor {
-                line: content.cursor.point.line.0,
-                column: content.cursor.point.column.0,
-                visible: content.cursor.shape != CursorShape::Hidden,
-                shape: match style.shape {
-                    CursorShape::Underline => CursorKind::Underline,
-                    CursorShape::Beam => CursorKind::Beam,
-                    _ => CursorKind::Block,
-                },
-                blinking: style.blinking,
-            },
+            display_offset: self.term.grid().display_offset(),
         }
     }
 

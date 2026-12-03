@@ -37,6 +37,15 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// is refused as a whole.
 pub const MAX_PENDING: usize = 16 * 1024 * 1024;
 
+/// The input modem lines of the port, `true` while a line is asserted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModemLines {
+    pub cts: bool,
+    pub dsr: bool,
+    pub cd: bool,
+    pub ri: bool,
+}
+
 pub(crate) trait PortIo: Send {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn write(&mut self, buf: &[u8]) -> io::Result<usize>;
@@ -67,6 +76,13 @@ pub(crate) trait PortIo: Send {
     /// Drive the RTS line.
     fn set_rts(&mut self, _on: bool) -> Result<(), PortError> {
         Ok(())
+    }
+    /// Read the input modem lines. Ports without them (a pty, a virtual
+    /// port, a test double) keep this default, which stops the polling.
+    fn modem_lines(&mut self) -> Result<ModemLines, PortError> {
+        Err(PortError::Io {
+            message: "The port has no modem lines".into(),
+        })
     }
 }
 
@@ -166,6 +182,27 @@ impl PortIo for SerialIo {
         self.port
             .write_request_to_send(on)
             .map_err(|error| named("RTS", error))
+    }
+
+    fn modem_lines(&mut self) -> Result<ModemLines, PortError> {
+        Ok(ModemLines {
+            cts: self
+                .port
+                .read_clear_to_send()
+                .map_err(|error| named("CTS", error))?,
+            dsr: self
+                .port
+                .read_data_set_ready()
+                .map_err(|error| named("DSR", error))?,
+            cd: self
+                .port
+                .read_carrier_detect()
+                .map_err(|error| named("CD", error))?,
+            ri: self
+                .port
+                .read_ring_indicator()
+                .map_err(|error| named("RI", error))?,
+        })
     }
 }
 

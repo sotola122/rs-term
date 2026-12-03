@@ -1,5 +1,6 @@
 //! One serial session and the modal commands around it.
 
+use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -8,8 +9,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rs_term_core::{
     default_palette, palette_by_name, EventRx, Input, KeyInput, Message, OpenedPort,
-    ReconnectPolicy, ScreenConfig, Session, SessionConfig, SessionError, Settings, TerminalPalette,
-    MAX_PENDING,
+    ReconnectPolicy, ScreenConfig, ScreenSnapshot, Session, SessionConfig, SessionError, Settings,
+    TerminalPalette, MAX_PENDING,
 };
 
 use crate::cli::Cli;
@@ -20,6 +21,8 @@ use crate::status::StatusView;
 mod connect;
 mod control;
 mod device;
+#[cfg(test)]
+mod flow_tests;
 mod format;
 mod log;
 mod macros;
@@ -76,6 +79,16 @@ pub struct App {
     /// The host terminal as the device drives it: pane title, bell,
     /// clipboard.
     device: device::Device,
+    /// The buffer `with_snapshot` refills.
+    frame_buffer: RefCell<ScreenSnapshot>,
+    /// The scrollback search in progress.
+    search: search::Search,
+    /// The macro that is running.
+    macro_run: Option<macros::MacroRun>,
+    /// The control endpoint other processes drive this one through.
+    control: Option<crate::control::Host>,
+    /// The file transfer menu and the transfer that owns the line.
+    transfer: transfer::TransferUi,
 }
 
 impl App {
@@ -147,6 +160,11 @@ impl App {
             last_tick: Instant::now(),
             startup: None,
             device: device::Device::new(),
+            frame_buffer: RefCell::new(ScreenSnapshot::default()),
+            search: search::Search::default(),
+            macro_run: None,
+            control: None,
+            transfer: transfer::TransferUi::default(),
         };
         if let Some(path) = cli.log {
             startup.push(app.start_log(path));
@@ -181,6 +199,7 @@ impl App {
     /// port thread has dropped the port, so the OS never closes a port that
     /// is still marked exclusive. Run it before the terminal is restored.
     pub fn shutdown(&mut self) {
+        self.cancel_transfer();
         self.events = None;
         self.opening = None;
         self.session.close();
@@ -198,7 +217,17 @@ impl App {
         &self.palette
     }
 
-    pub fn snapshot(&self) -> rs_term_core::ScreenSnapshot {
+    /// Runs `draw` on the viewport as it is now. The snapshot lives in the app
+    /// and is refilled in place, so a frame allocates nothing at a steady size.
+    pub fn with_snapshot<R>(&self, draw: impl FnOnce(&ScreenSnapshot) -> R) -> R {
+        let mut buffer = self.frame_buffer.borrow_mut();
+        self.session.snapshot_into(&mut buffer);
+        draw(&buffer)
+    }
+
+    /// A fresh copy of the viewport, for assertions.
+    #[cfg(test)]
+    fn snapshot(&self) -> ScreenSnapshot {
         self.session.screen_content()
     }
 
@@ -218,7 +247,11 @@ impl App {
             log: log_word(self.session.log_state()),
             rx: self.session.rx_bytes(),
             tx: self.session.tx_bytes(),
-            message: self.status_message(),
+            message: self
+                .transfer_message()
+                .or_else(|| self.status_message())
+                .or_else(|| self.macro_status()),
+            modem: self.session.modem_lines(),
         }
     }
 
@@ -249,6 +282,9 @@ impl App {
 
     pub fn on_paste(&mut self, text: String) {
         if self.help {
+            return;
+        }
+        if self.transfer_active() {
             return;
         }
         if self.modal == Some(Modal::Theme) {
@@ -284,12 +320,18 @@ impl App {
             }
             return;
         }
+        if self.transfer_key(key) {
+            return;
+        }
         if is_shift_insert(&key) {
             self.paste_clipboard();
             return;
         }
         if self.modal.is_some() {
             self.on_modal_key(key);
+            return;
+        }
+        if self.search_key(&key) {
             return;
         }
         let focus = if self.prefix_armed {

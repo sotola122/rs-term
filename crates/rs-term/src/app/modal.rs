@@ -17,9 +17,13 @@ pub enum Modal {
     SendFile,
     LogPath,
     BinaryLogPath,
+    MacroPath,
     Baud,
     Encoding,
     Theme,
+    Search,
+    TransferMenu,
+    TransferPath,
 }
 
 pub struct ModalBody {
@@ -129,6 +133,11 @@ impl App {
                 lines.push((format!("> {}█", self.input), false));
                 "Start binary log"
             }
+            Modal::MacroPath => {
+                lines.push(("Path of the macro file".into(), false));
+                lines.push((format!("> {}█", self.input), false));
+                "Run macro"
+            }
             Modal::Baud => {
                 lines.push(("Baud rate (1 to 4000000)".into(), false));
                 lines.push((format!("> {}█", self.input), false));
@@ -147,6 +156,20 @@ impl App {
                 }
                 "Theme"
             }
+            Modal::Search => {
+                lines.push(("Text, or re:REGEX. Case is ignored".into(), false));
+                lines.push((format!("> {}█", self.input), false));
+                "Search"
+            }
+            Modal::TransferMenu => {
+                lines.extend(self.transfer_menu_lines());
+                "File transfer"
+            }
+            Modal::TransferPath => {
+                lines.push((self.transfer_prompt().into(), false));
+                lines.push((format!("> {}█", self.input), false));
+                self.transfer_title()
+            }
         };
         let pinned = pinned.unwrap_or(lines.len());
         Some(ModalBody {
@@ -160,6 +183,10 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let picker = self.modal == Some(Modal::Picker);
+        if self.modal == Some(Modal::TransferMenu) {
+            self.transfer_menu_key(key);
+            return;
+        }
         if self.modal == Some(Modal::Theme) {
             match key.code {
                 KeyCode::Esc => {
@@ -264,6 +291,14 @@ impl App {
                 let message = self.start_binary_log(PathBuf::from(input));
                 self.session.set_message(message);
             }
+            Modal::MacroPath => {
+                if input.is_empty() {
+                    self.modal_error = Some("Path is empty".into());
+                    return;
+                }
+                self.close_modal();
+                self.run_macro_file(PathBuf::from(input));
+            }
             Modal::Baud => match cli::parse_baud(&input) {
                 Ok(baud) => {
                     self.close_modal();
@@ -278,6 +313,9 @@ impl App {
                 self.session
                     .set_message(Message::info(format!("Theme: {}", self.palette.name)));
             }
+            Modal::TransferMenu => self.open_transfer_path(),
+            Modal::TransferPath => self.confirm_transfer_path(&input),
+            Modal::Search => self.confirm_search(&input),
             Modal::Encoding => match cli::parse_encoding(&input) {
                 Ok(encoding) => {
                     self.close_modal();

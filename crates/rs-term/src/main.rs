@@ -2,6 +2,7 @@
 
 mod app;
 mod cli;
+mod control;
 mod copy;
 mod keys;
 mod redraw;
@@ -18,11 +19,15 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::app::App;
-use crate::redraw::RedrawGate;
+use crate::redraw::{Pacer, RedrawGate};
 use crate::term::TermGuard;
 
 fn main() {
-    let cli = match cli::parse_os(std::env::args_os().skip(1)) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "ctl") {
+        std::process::exit(control::client::run(&args[1..]));
+    }
+    let cli = match cli::parse_os(args) {
         Ok(cli) => cli,
         Err(error) => {
             eprintln!("{error}");
@@ -70,6 +75,9 @@ fn run(cli: cli::Cli) -> io::Result<()> {
     }
 }
 
+/// Terminal events handled in one pass before the screen is drawn.
+const EVENT_BATCH: usize = 64;
+
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -77,35 +85,56 @@ fn event_loop(
     let size = terminal.size()?;
     app.on_resize(size.width, size.height);
     let mut gate = RedrawGate::default();
+    let mut pacer = Pacer::default();
     let mut dirty = true;
     // The host cursor style last sent; it changes rarely, so it is sent only
     // then. `draw` returns it when the cursor is placed by the host.
     let mut cursor_style = None;
     while !app.should_quit() {
-        dirty |= app.drain_serial();
+        let now = Instant::now();
+        let data = app.drain_serial();
+        if data {
+            pacer.activity(now);
+        }
+        dirty |= data;
         dirty |= app.sync_device();
-        if gate.should_draw(dirty, app.status_view(), Instant::now()) {
+        dirty |= app.sync_search();
+        if let Some(status) = gate.frame(dirty, now, || app.status_view()) {
             let mut wanted = None;
-            terminal.draw(|frame| wanted = view::draw(frame, app))?;
+            terminal.draw(|frame| wanted = view::draw_with(frame, app, status))?;
             term::apply_cursor_style(terminal.backend_mut(), wanted, &mut cursor_style)?;
             dirty = false;
         }
-        if signal::wait_event(Duration::from_millis(10))? {
-            match event::read()? {
-                Event::Key(key) => app.on_key(key),
-                Event::Mouse(mouse)
-                    if mouse.kind == MouseEventKind::Moved && !app.wants_mouse_moves() =>
-                {
-                    continue
+        // Serial data cannot wake this wait, so it is short while the line is
+        // busy (see `Pacer`). Input wakes it at once.
+        if signal::wait_event(pacer.wait(Instant::now()))? {
+            // Everything already queued is handled before the next draw, so a
+            // paste or a mouse drag costs one frame, not one per event.
+            for _ in 0..EVENT_BATCH {
+                dirty |= handle_event(app, event::read()?);
+                if app.should_quit() || !signal::wait_event(Duration::ZERO)? {
+                    break;
                 }
-                Event::Mouse(mouse) => app.on_mouse(mouse),
-                Event::FocusGained => app.on_focus(true),
-                Event::FocusLost => app.on_focus(false),
-                Event::Resize(width, height) => app.on_resize(width, height),
-                Event::Paste(text) => app.on_paste(text),
             }
-            dirty = true;
+            pacer.activity(Instant::now());
         }
     }
     Ok(())
+}
+
+/// Applies one terminal event. True when the screen may have changed.
+fn handle_event(app: &mut App, event: Event) -> bool {
+    match event {
+        Event::Key(key) => app.on_key(key),
+        // Moves with no button held matter only to a device that asked.
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved && !app.wants_mouse_moves() => {
+            return false
+        }
+        Event::Mouse(mouse) => app.on_mouse(mouse),
+        Event::FocusGained => app.on_focus(true),
+        Event::FocusLost => app.on_focus(false),
+        Event::Resize(width, height) => app.on_resize(width, height),
+        Event::Paste(text) => app.on_paste(text),
+    }
+    true
 }

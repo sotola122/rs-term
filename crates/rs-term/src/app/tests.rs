@@ -417,41 +417,196 @@ fn prefix_capital_n_cycles_the_transmit_newline_only() {
     assert_eq!(app.session.newline().receive, receive);
 }
 
-#[test]
-fn commands_of_later_features_report_that_they_are_not_available_yet() {
-    for (key, what) in [('x', "file transfer"), ('m', "macro"), ('/', "search")] {
-        let mut app = idle_app();
-        prefix_then(&mut app, key);
-        let (severity, text) = note(&app);
-        assert_eq!(severity, Severity::Warn, "{key}");
-        assert!(
-            text.starts_with("Not available yet:") && text.contains(what),
-            "{key}: {text}"
-        );
-        assert!(app.modal.is_none() && !app.prefix_armed, "{key}");
+fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        press(app, KeyCode::Char(ch));
     }
 }
 
-#[test]
-fn startup_options_for_later_features_reach_their_methods() {
-    let cli = Cli {
-        macro_file: Some(PathBuf::from("boot.macro")),
-        ..Cli::default()
-    };
-    let app = App::with_settings(cli, Settings::default(), None);
-    assert!(note(&app).1.contains("macro boot.macro"));
+fn modal_title(app: &App) -> &'static str {
+    app.modal_body().expect("a dialog").title
+}
 
+#[test]
+fn prefix_x_without_an_open_port_is_an_error() {
+    let mut app = idle_app();
+    prefix_then(&mut app, 'x');
+    assert_eq!(
+        note(&app),
+        (Severity::Error, "No open port to transfer on".into())
+    );
+    assert!(app.modal.is_none() && !app.prefix_armed);
+}
+
+#[test]
+fn the_transfer_menu_picks_protocol_and_direction_then_asks_for_the_path() {
+    let mut app = idle_app();
+    app.open_text(Modal::TransferMenu, String::new());
+    let body = app.modal_body().unwrap();
+    assert_eq!(body.title, "File transfer");
+    assert!(body.lines[1].0.contains("XMODEM") && body.lines[1].1);
+    assert!(body.lines[2].0.contains("Send") && !body.lines[2].1);
+    press(&mut app, KeyCode::Right);
+    assert!(app.modal_body().unwrap().lines[1].0.contains("XMODEM-1K"));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Left);
+    assert!(
+        app.modal_body().unwrap().lines[1].0.contains("ZMODEM"),
+        "wraps around"
+    );
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Right);
+    assert!(app.modal_body().unwrap().lines[2].0.contains("Receive"));
+    assert!(app.modal_body().unwrap().lines[2].1);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.modal, Some(Modal::TransferPath));
+    assert_eq!(modal_title(&app), "ZMODEM receive");
+    assert_eq!(app.input, ".", "the current directory by default");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn the_receive_prompt_starts_in_the_configured_directory() {
+    let mut settings = Settings::default();
+    settings.transfer.directory = "/tmp/in".into();
+    let mut app = App::with_settings(Cli::default(), settings, None);
+    press(&mut app, KeyCode::Esc);
+    app.open_text(Modal::TransferMenu, String::new());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(modal_title(&app), "YMODEM receive");
+    assert_eq!(app.input, "/tmp/in");
+    press(&mut app, KeyCode::Esc);
+    app.open_text(Modal::TransferMenu, String::new());
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(modal_title(&app), "XMODEM receive");
+    assert_eq!(app.input, format!("/tmp/in{}", std::path::MAIN_SEPARATOR));
+}
+
+#[test]
+fn a_transfer_path_that_cannot_start_keeps_the_prompt_open_with_the_reason() {
+    let dir = temp_dir("transfer-prompt");
+    let mut app = idle_app();
+    app.open_text(Modal::TransferMenu, String::new());
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.modal_error.as_deref(), Some("Path is empty"));
+    let missing = dir.join("missing.bin");
+    type_text(&mut app, &missing.display().to_string());
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.modal, Some(Modal::TransferPath));
+    assert!(app.modal_error.as_deref().unwrap().contains("Cannot read"));
+    assert!(!app.transfer_active());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_transfer_ends_as_failed_when_the_port_is_gone_and_leaves_no_partial_file() {
+    let dir = temp_dir("transfer-lost");
+    let target = dir.join("in.bin");
+    let mut app = idle_app();
+    app.open_text(Modal::TransferMenu, String::new());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    type_text(&mut app, &target.display().to_string());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert!(!app.transfer_active());
+    assert_eq!(
+        note(&app),
+        (Severity::Error, "Transfer failed: Port lost".into())
+    );
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A control endpoint name no other test or process uses.
+fn control_name(tag: &str) -> String {
+    format!("t{}-{tag}", std::process::id())
+}
+
+fn app_with_control(name: &str) -> App {
     let cli = Cli {
-        control: Some("bench1".into()),
+        control: Some(name.to_string()),
         ..Cli::default()
     };
-    let app = App::with_settings(cli, Settings::default(), None);
-    assert!(note(&app).1.contains("control endpoint bench1"));
+    App::with_settings(cli, Settings::default(), None)
+}
+
+#[test]
+fn the_control_endpoint_opens_from_the_option_or_the_settings() {
+    let name = control_name("opt");
+    let app = app_with_control(&name);
+    assert!(app.control.is_some());
+    assert!(crate::control::Endpoint::named(&name)
+        .unwrap()
+        .connect()
+        .is_ok());
+    // Closing the app removes the endpoint.
+    #[cfg(unix)]
+    {
+        let endpoint = crate::control::Endpoint::named(&name).unwrap();
+        drop(app);
+        assert!(endpoint.connect().is_err());
+    }
 
     let mut settings = Settings::default();
-    settings.control.name = "from-file".into();
+    settings.control.name = control_name("file");
     let app = App::with_settings(Cli::default(), settings, None);
-    assert!(note(&app).1.contains("control endpoint from-file"));
+    assert!(app.control.is_some());
+}
+
+#[test]
+fn a_bad_or_taken_control_name_is_reported_on_the_status_line() {
+    let app = app_with_control("bad name");
+    assert!(app.control.is_none());
+    let (severity, text) = note(&app);
+    assert_eq!(severity, Severity::Error);
+    assert!(text.starts_with("Control name must be"), "{text}");
+
+    let name = control_name("taken");
+    let first = app_with_control(&name);
+    let second = app_with_control(&name);
+    assert!(first.control.is_some() && second.control.is_none());
+    let (severity, text) = note(&second);
+    assert_eq!(severity, Severity::Error);
+    assert!(text.contains(&name) && text.contains("listening"), "{text}");
+}
+
+#[test]
+fn control_requests_are_served_by_the_tick() {
+    use crate::control::client::request_once;
+    use crate::control::Reply;
+
+    let name = control_name("tick");
+    let mut app = app_with_control(&name);
+    let endpoint = crate::control::Endpoint::named(&name).unwrap();
+    let mut ask = |line: &'static str| {
+        let endpoint = endpoint.clone();
+        let client =
+            std::thread::spawn(move || request_once(&endpoint.connect().unwrap(), line).unwrap());
+        while !client.is_finished() {
+            app.control_tick("");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        client.join().unwrap()
+    };
+    let Reply::Ok(status) = ask("status") else {
+        panic!("status failed");
+    };
+    assert!(status.contains("link: disconnected\n"), "{status}");
+    assert!(status.contains("rx: 0\ntx: 0\n"), "{status}");
+    // No port is open, so sending fails and the reply says so.
+    assert!(matches!(ask("send hi"), Reply::Err(_)));
+    assert!(matches!(ask("sendhex 00"), Reply::Err(_)));
 }
 
 #[test]

@@ -92,6 +92,7 @@ sudo apt install pkg-config libudev-dev
 
 ```text
 rs-term [PORT] [options]
+rs-term ctl NAME REQUEST...      (see Control endpoint)
 ```
 
 If `PORT` is omitted, rs-term starts with a port picker. Each line shows the path and the kind of the port; a USB port also shows `VID:PID`, the product, the manufacturer and the serial number when the device reports them, for example `/dev/ttyUSB0  USB 10c4:ea60 CP2102N (Silicon Labs) SN 0001`. Typed text filters the list by any of these (several words must all match). Enter opens the highlighted port when the typed text is empty or only a filter. Text that looks like a port name is opened as typed, even if it is not in the list: a listed path, text with a path separator (`/dev/ttyUSB7`, `\\.\COM12`), `COM` followed by digits (`COM9`, so it does not open `COM91`), or a name starting with `tty` or `cu.`. Filter text that matches no port is opened as typed too.
@@ -157,7 +158,7 @@ The default prefix is Ctrl+A (change it with `--prefix`). Press the prefix, then
 | `s` | Send: send a string |
 | `f` | File: send a file |
 | `x` | Transfer: send or receive a file with XMODEM, YMODEM or ZMODEM |
-| `m` | Macro: run a macro file |
+| `m` | Macro: run a macro file (prompts for a path); while one runs, stop it |
 | `u` | Baud: change the baud rate |
 | `e` | Encoding: change the encoding (`sjis` or `utf8`) |
 | `E` | Local echo: turn it on or off |
@@ -184,9 +185,9 @@ Notes:
 - A log cannot be started while one is running; stop it first with `L`.
 - Local echo and newlines: prefix then `E` turns local echo on or off. Prefix then `n` steps the receive newline through `auto`, `cr`, `crlf`, `lf`; prefix then `N` steps the transmit newline through `cr`, `crlf`, `lf`. The status line shows the new value. These changes are not saved unless you press prefix then `W`.
 - Release: prefix then `h` closes the port so another program can use it, and reopens it once it is free again (after `serial.release_settle_ms`). See [Connection](#connection).
-- Transfer: prefix then `x` sends or receives a file with XMODEM, YMODEM or ZMODEM. Received files go to `transfer.directory`.
-- Macro: prefix then `m` asks for a macro file and runs it; `--macro PATH` runs one at startup.
-- Search: prefix then `/` searches the scrollback.
+- Transfer: prefix then `x` opens the transfer menu: XMODEM, XMODEM-1K, YMODEM or ZMODEM, send or receive. Prefix then `x` or Esc cancels a running transfer. See [File transfer](#file-transfer).
+- Macro: prefix then `m` asks for a macro file and runs it; prefix then `m` again while it runs stops it. `--macro PATH` runs one at startup. See [Macros](#macros).
+- Search: prefix then `/` asks for the text to find in the scrollback and on the screen. Plain text is matched literally and ignoring case; `re:` starts a regular expression (also case-insensitive, `(?-i)` turns that off; `^` and `$` do not work as line anchors and `\b` is rejected, because the search runs over the grid, not over lines). A match that continues on the next screen row because the line wrapped is found as one match. Enter selects the newest match, scrolling to it if it is not on screen, and highlights all matches in the theme's selection color (the current one fully, the others half). While the search is on, `n` or Up go to the next older match and `N` or Down to the next newer one (they stop at the ends), prefix commands and scrolling keep working, and the keys that would go to the port are not sent. Esc leaves the search and returns to the latest output. Output that arrives meanwhile is searched too, at most four times a second. Prefix then `/` while searching asks again, with the last text filled in.
 - Save: prefix then `W` writes the serial parameters, encoding, newlines, local echo and theme in effect to the settings file. See [Configuration](#configuration).
 
 ## Status line
@@ -200,11 +201,15 @@ The bottom row shows, from left to right:
 | port | The port path, or `no port` (no port selected) |
 | frame | Baud rate and framing, e.g. `115200 8N1`; `XON/XOFF` or `RTS/CTS` is appended when flow control is on |
 | encoding | `Shift_JIS` or `UTF-8` |
+| `CTS DSR CD RI` | The input modem lines of the open port, read every 250 ms: a line that is asserted is green, one that is not is gray. Not shown while disconnected, or when the port has no modem lines (a pty, some virtual ports) |
 | log state | Right-aligned: `LOG off`, `LOG on` (text log running), `LOG failed`, `LOG bin` (binary log running) |
 | `RX n` / `TX n` | Right-aligned: bytes received / sent |
 | message | Just left of the log state and the counters. Info is plain text and disappears after about 3 seconds; warnings are prefixed `WARN ` (yellow) and errors `ERR ` (red) and stay until replaced. Text that does not fit is cut with `...`, or dropped if there is no room |
+| `MACRO <file>` | In the message place, while a macro runs and nothing else has a message to show |
+| `XFER <protocol> <send/receive> <file> <done>/<size> KiB` | In the message place, while a file transfer runs, e.g. `XFER Y send foo.bin 12.3/40.0 KiB`. `<protocol>` is `X`, `X-1K`, `Y` or `Z`; a batch adds `(n done)` |
+| `Search: <text> (n/m)` | In the message place, while a search is on: the current match and the number of matches (`not found`, as a warning, when there are none). Errors still win |
 
-The link symbol, port, frame and encoding are never cut. If they and the log state and counters do not fit together, the log state and counters are dropped. While the prefix is armed, the right side lists the commands (`c connect  d disconnect  ... Esc cancel`) instead, or only their keys (`c d r h b l B L s f x m u e E n N p t W / ? q Esc`) when the full list does not fit. If even the keys do not fit beside the left items, the left side shrinks to the link symbol and `PREFIX` and the list gets the rest of the row.
+The link symbol, port, frame and encoding are never cut. If they and the log state and counters do not fit together, the log state and counters are dropped. The modem lines go first: they are shown only while the state still fits beside them. While the prefix is armed, the right side lists the commands (`c connect  d disconnect  ... Esc cancel`) instead, or only their keys (`c d r h b l B L s f x m u e E n N p t W / ? q Esc`) when the full list does not fit. If even the keys do not fit beside the left items, the left side shrinks to the link symbol and `PREFIX` and the list gets the rest of the row. The modem lines are not shown while the prefix is armed.
 
 ## Connection
 
@@ -234,6 +239,142 @@ Prefix then `f` asks for a path and sends the file as it is. A file is a regular
 With `send.char_delay_ms` or `send.line_delay_ms` above 0 the file is sent slowly, for devices that cannot take it at full speed: the first delay follows every byte, the second follows every line end instead (the last byte of the transmit newline). With both at 0 the file is written in one piece. Keys you type meanwhile are sent in order with the file. A slow send ends when the port is disconnected, released or lost; the rest of the file is dropped.
 
 A string (prefix then `s`) and a paste are sent the same way: encoded as usual (session encoding, transmit newline, bracketed-paste markers if the device asked for them) and then paced by the same two delays. Local echo shows the text as it does without a delay. A disconnect, a release or a lost port ends them too.
+
+### File transfer
+
+Prefix then `x` opens a menu with the protocol and the direction (Up/Down pick the row, Left/Right change it, Enter goes on) and then asks for a path. It needs an open port.
+
+| Protocol | Notes |
+| --- | --- |
+| XMODEM | One file, 128-byte blocks. The receiver asks for CRC (`C`) and falls back to the checksum after three tries. |
+| XMODEM-1K | One file, 1024-byte blocks with CRC. Toward a receiver that only knows the checksum it sends 128-byte blocks. |
+| YMODEM | A batch of files. Each file starts with a header block with its name, size and modification time, which the receiver applies. |
+| ZMODEM | A batch of files, with crash recovery. |
+
+What the path means:
+
+- Send, XMODEM: the file. The whole line is the path, so spaces are fine; quotes are optional.
+- Send, YMODEM and ZMODEM: one or more files separated by spaces. Put a path that has spaces in single or double quotes. A backslash is a plain character, so Windows paths work as typed.
+- Receive, XMODEM: the file to create. It must not exist yet. The prompt starts with `transfer.directory`.
+- Receive, YMODEM and ZMODEM: the directory the files go to (`transfer.directory`, else the current directory; it must exist). Names come from the sender, reduced to a plain file name (no directory part, no control characters or `<>:"|?*`, no reserved Windows device names). A file is never overwritten: when the name is taken the new file becomes `name.1`, `name.2`, and so on.
+
+XMODEM has no file size. A received file loses the SUB (`0x1A`) padding at its end, and with it any SUB bytes the original ended with. YMODEM carries the size, so the received file has exactly the original length.
+
+While a transfer runs it owns the line: the screen, the text log and the scrollback do not see the received bytes (the binary log and the RX counter do), and keys, pastes and strings are not sent. Prefix then `x` or Esc cancels (a cancel sequence goes to the other side; a file XMODEM or YMODEM was still receiving is deleted). Prefix then `q` and `?` still work. A block is asked for or sent again up to 10 times and waits 10 seconds for an answer; the first answer from the other side may take 60 seconds. If the port is lost or closed the transfer fails. The status line shows the progress and, at the end, `Transfer failed: <reason>` or a summary such as `Received foo.bin (1234 bytes)`.
+
+Start the other side first or right after: the receiver repeats its start request every 3 seconds, and a sender waits for it.
+
+## Macros
+
+A macro is a text file of commands, a subset of the Tera Term macro language (TTL). Prefix then `m` asks for a path (it starts with the current directory) and runs the file; `--macro PATH` runs one once the connect has started. The file is UTF-8. While it runs the status line shows `MACRO <file>`; prefix then `m` again stops it. Only one macro runs at a time. An error ends the macro and the status line shows it with the line number, for example `Macro login.ttl: line 4: unknown command 'sendln2'`. The whole file is checked before anything is sent.
+
+A macro does not run while the port is being opened. It does not wait for a closed port: a send without an open port ends the macro with that error. Received text is kept for `wait` (up to 64 KiB); it is also shown and logged as usual. Sends use the session encoding and local echo and follow `send.char_delay_ms` / `send.line_delay_ms`, but there is no newline conversion and no bracketed-paste markers: a `#13` is a CR byte, and `sendln` adds the transmit newline.
+
+```
+; log in to a router
+timeout = 10
+wait 'login:' 'Username:'
+if result = 0 goto failed
+sendln 'admin'
+wait 'Password:'
+sendln 'secret'
+waitln '#' '>'
+logopen 'session.log'
+sendln 'show version'
+waitln 'uptime'
+logclose
+dispstr 'logged in'
+end
+
+:failed
+messagebox 'login failed'
+```
+
+Commands and names are not case-sensitive. `;` starts a comment (outside a string). Labels are `:name` on a line of their own.
+
+| Item | Meaning |
+| --- | --- |
+| `'text'`, `"text"` | A string. Strings, character codes (`#13`, `#$0D`) and variables can follow each other: `send 'AT' #13`. Codes 128 to 255 are sent as single bytes, whatever the encoding is |
+| `send ...` | Send the text as it is |
+| `sendln ...` | Send the text, then the transmit newline (prefix then `N`) |
+| `sendbreak` | Send a break (250 ms) |
+| `wait 's1' 's2' ...` | Wait for text. `result` is the number (from 1) of the string whose text came first, or 0 on timeout. Text a wait has used is not used again; text that arrived before the `wait` counts. Strings written without a space between them are one string (`'a'#13`); a space starts the next one |
+| `waitln 's1' 's2' ...` | Like `wait`, for the first complete line (ended by CR or LF) that contains one of the strings |
+| `timeout = N` | The limit of a `wait` in seconds; 0 (the start value) waits forever |
+| `mtimeout = N` | The same in milliseconds |
+| `pause N`, `mpause N` | Pause for N seconds / milliseconds. Received text is kept meanwhile |
+| `flushrecv` | Drop the received text no `wait` has used |
+| `logopen 'path'`, `logclose` | Start the text log (as prefix then `l`) and stop it. A log that cannot start ends the macro |
+| `dispstr ...`, `messagebox ...` | Show the text on the status line. A variable shows as a number |
+| `:label`, `goto label` | Jump |
+| `if A op B goto label` | Jump when the comparison holds. `op` is `=`, `<>`, `<`, `>`, `<=` or `>=`; `if A goto label` jumps when A is not 0 |
+| `if A op B then` ... `else` ... `endif` | A block; `else` is optional and blocks nest |
+| `name = expression` | Set an integer variable. Expressions use whole numbers (`12`, `$FF`), variables, `+ - * /`, unary `-` and parentheses; a division by zero or a variable without a value ends the macro. In `send`, a variable is sent as a character code (0 to 255) |
+| `end` | End the macro |
+
+A macro that loops without waiting does not freeze rs-term: it runs a bounded number of commands per cycle. Stop it with prefix then `m`.
+
+## Control endpoint
+
+`--control NAME` (or `control.name` in the settings file) makes rs-term serve a local endpoint, so a script can drive the session from another process. `NAME` is 1 to 64 characters of `A-Z a-z 0-9 . _ -`. Several clients may be connected at once.
+
+| Platform | Endpoint |
+| --- | --- |
+| Linux | Unix domain socket `$XDG_RUNTIME_DIR/rs-term/NAME.sock`, or `/tmp/rs-term-<uid>/NAME.sock` when `XDG_RUNTIME_DIR` is not set. The directory is private to the user (mode `0700`). |
+| Windows | Named pipe `\\.\pipe\rs-term-NAME`, open to the current user only. |
+
+A socket file left behind by a process that is gone is replaced. If another rs-term is listening on the name, the status line says so and no endpoint is opened. The socket file is removed when rs-term exits.
+
+### `rs-term ctl`
+
+```text
+rs-term ctl NAME REQUEST...
+rs-term ctl --list
+```
+
+`rs-term ctl` joins the arguments after `NAME` with spaces into one request line, sends it and prints the payload of the reply to stdout. The exit status is `0` for `ok`, `1` for `err` (the message goes to stderr) and `2` for a usage or connect error. `--list` prints the live endpoints, one name per line.
+
+```sh
+rs-term /dev/ttyUSB0 --control bench1      # in one pane
+rs-term ctl --list                         # bench1
+rs-term ctl bench1 sendln 'AT+GMR'
+rs-term ctl bench1 expect 3000 'OK\r\n'    # prints the text up to and including OK
+rs-term ctl bench1 status
+rs-term ctl bench1 subscribe > rx.txt      # until interrupted
+```
+
+### Requests
+
+A request is one UTF-8 line. In `TEXT`, write `\r`, `\n`, `\t`, `\\` and `\xHH` (`00` to `7f`) for control characters. Only the first space after the word separates the arguments, so the other spaces belong to `TEXT`.
+
+| Request | Effect |
+| --- | --- |
+| `send TEXT` | Types `TEXT` as typed or pasted text: session encoding, line ends become the transmit newline, local echo applies. No newline is added. |
+| `sendln TEXT` | The same, then the transmit newline. `sendln` alone sends just the newline. |
+| `sendhex HEX` | Sends raw bytes, for example `sendhex 41 54 0d`. Spaces between the digits are allowed. |
+| `break` | Sends a break. |
+| `status` | Replies with `key: value` lines: `port`, `link` (`open`, `opening`, `waiting`, `lost`, `disconnected`), `serial` (baud, frame and flow control as on the status line), `encoding`, `rx` and `tx` (byte counters), `log` (`off`, `on`, `bin`, `failed`). |
+| `read MS` | Replies with the text received during the next `MS` milliseconds (0 to 3600000). The payload may be empty. |
+| `expect MS TEXT` | Waits until `TEXT` appears in the text received after the request, even when it arrives in several pieces. Replies with the received text up to and including the match; after `MS` milliseconds without a match it replies `err timeout`. |
+| `subscribe` | Streams the received text until the client disconnects. |
+
+Text is waited for only from the moment the request arrives. A script that sends a command and then expects its answer in a second request can miss a fast reply; keep one connection open for `subscribe`, or start `expect` first.
+
+The text that `read`, `expect` and `subscribe` see is the received text decoded in the session encoding, without terminal escape sequences; carriage returns and line feeds appear as `\r` and `\n` (a device that ends lines with CR LF answers `OK\r\n`). `send`, `sendln` and `sendhex` fail with `err` when the port is not open or the text cannot be encoded; with `[send]` delays set (see Configuration) `send` and `sendln` are paced as a paste is.
+
+### Replies
+
+Every reply starts with a line, and `ok` replies with a payload carry its length in bytes:
+
+```text
+ok\n                      success, no payload
+ok <len>\n<payload>\n     success; exactly <len> bytes of payload, then a newline
+err <message>\n           failure; the message is one line
+```
+
+A connection serves requests one after another. After `subscribe` the server sends one `ok <len>` frame per received chunk, and now and then an empty `ok` as a heartbeat; the connection ends when the client closes it. A request line is at most 1 MiB, an `ok` payload at most 4 MiB, and 32 clients may be connected at once.
+
+Talking to the endpoint without `rs-term ctl` works the same way on Linux, for example `printf 'status\n' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/rs-term/bench1.sock`.
 
 ## Configuration
 

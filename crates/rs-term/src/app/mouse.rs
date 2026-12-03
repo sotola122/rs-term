@@ -134,9 +134,9 @@ impl App {
     }
 
     fn cell_at(&self, column: u16, row: u16) -> (i32, usize) {
-        let snap = self.session.screen_content();
-        let column = (column as usize).min(snap.columns.saturating_sub(1));
-        let line = viewport_to_line(row as usize, snap.rows, snap.display_offset);
+        let view = self.session.viewport();
+        let column = (column as usize).min(view.columns.saturating_sub(1));
+        let line = viewport_to_line(row as usize, view.rows, view.display_offset);
         (line, column)
     }
 }
@@ -285,5 +285,17 @@ mod tests {
         assert!(app.wants_mouse_moves());
         app.settings.terminal.mouse_reporting = false;
         assert!(!app.wants_mouse_moves());
+    }
+
+    #[test]
+    fn a_screen_row_maps_to_a_grid_line_and_the_column_is_clamped() {
+        let mut app = app_with_history(false, false);
+        assert_eq!(app.cell_at(10, 3), (3, 10));
+        // Past the right edge the column is clamped.
+        assert_eq!(app.cell_at(500, 3), (3, 79));
+        // Scrolled back, the same screen row is that many lines higher.
+        app.on_mouse(event(MouseEventKind::ScrollUp, 3, 5, KeyModifiers::NONE));
+        let shown = offset(&app) as i32;
+        assert_eq!(app.cell_at(10, 3), (3 - shown, 10));
     }
 }

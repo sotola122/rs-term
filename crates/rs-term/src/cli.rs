@@ -18,6 +18,7 @@ Copyright 2026 sotola122
 
 Usage:
   rs-term [PORT] [OPTIONS]
+  rs-term ctl NAME REQUEST...     drive a running rs-term (see ctl --help)
 
 Without PORT, pick a port or type a path inside the screen.
 One process holds one connection. Splitting is left to herdr, tmux or
@@ -85,6 +86,62 @@ pub static HELP: LazyLock<String> = LazyLock::new(|| {
 /// `rs-term <version>`, for `--version`.
 pub fn version_line() -> String {
     format!("rs-term {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The `--help` text of `rs-term ctl`.
+pub const CTL_HELP: &str = "\
+rs-term ctl - send a request to the control endpoint of a running rs-term
+
+Usage:
+  rs-term ctl NAME REQUEST...
+  rs-term ctl --list
+
+NAME is the name given with --control. The arguments after it are joined
+with spaces into one request line. The payload of the reply goes to stdout.
+Exit status: 0 on ok, 1 on err, 2 on a usage or connect error.
+
+Requests (in TEXT, write \\r \\n \\t \\\\ and \\xHH for control characters):
+  send TEXT         type TEXT; no newline is added
+  sendln TEXT       type TEXT and the transmit newline
+  sendhex HEX       send raw bytes, e.g. \"41 54 0d\"
+  break             send a break
+  status            port, link, baud and frame, encoding, counters, log
+  read MS           print the text received during the next MS milliseconds
+  expect MS TEXT    wait for TEXT; print the text up to and including it
+  subscribe         print received text until interrupted
+
+Options:
+      --list        list the live endpoints
+  -h, --help
+";
+
+/// What `rs-term ctl` was asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ctl {
+    Help,
+    List,
+    Request { name: String, line: String },
+}
+
+/// Parses the arguments after `ctl`.
+pub fn parse_ctl(args: &[&str]) -> Result<Ctl, String> {
+    match args {
+        [] => Err("Usage: rs-term ctl NAME REQUEST... | rs-term ctl --list".into()),
+        ["-h" | "--help"] => Ok(Ctl::Help),
+        ["--list"] => Ok(Ctl::List),
+        [flag, ..] if flag.starts_with('-') => Err(format!("Unknown option `{flag}`")),
+        [_] => Err("Missing request".into()),
+        [name, request @ ..] => {
+            let line = request.join(" ");
+            if line.contains(['\r', '\n']) {
+                return Err("The request is one line; write line ends as \\r and \\n".into());
+            }
+            Ok(Ctl::Request {
+                name: name.to_string(),
+                line,
+            })
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -773,5 +830,25 @@ mod tests {
         let cli = parse_os(["--baud=9600", "COM3"].map(OsString::from)).unwrap();
         assert_eq!(cli.baud, Some(9600));
         assert_eq!(cli.port.as_deref(), Some("COM3"));
+    }
+
+    #[test]
+    fn parses_the_ctl_subcommand() {
+        assert_eq!(parse_ctl(&["--list"]), Ok(Ctl::List));
+        assert_eq!(parse_ctl(&["--help"]), Ok(Ctl::Help));
+        assert_eq!(
+            parse_ctl(&["bench1", "sendln", "AT", "I"]),
+            Ok(Ctl::Request {
+                name: "bench1".into(),
+                line: "sendln AT I".into()
+            })
+        );
+        assert!(parse_ctl(&[]).is_err());
+        assert!(parse_ctl(&["bench1"]).is_err());
+        assert!(parse_ctl(&["--bogus"]).is_err());
+        assert!(parse_ctl(&["--list", "x"]).is_err());
+        assert!(parse_ctl(&["bench1", "send", "a\nb"]).is_err());
+        assert!(CTL_HELP.is_ascii());
+        assert!(CTL_HELP.lines().all(|line| line.len() <= 80));
     }
 }

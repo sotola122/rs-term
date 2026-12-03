@@ -68,10 +68,16 @@ impl App {
         self.events = None;
     }
 
-    /// The message the status line shows: the note, else what a waiting
-    /// port is waiting for.
+    /// The message the status line shows: an error, else the search status
+    /// while a search is on, else the note, else what a waiting port is
+    /// waiting for.
     pub(super) fn status_message(&self) -> Option<(Severity, String)> {
         let note = self.session.note();
+        if note.is_none_or(|note| note.severity != Severity::Error) {
+            if let Some(text) = self.search_text() {
+                return Some((Severity::Info, text));
+            }
+        }
         match note {
             Some(note) => Some((note.severity, note.text.clone())),
             None => waiting_text(self.session.link()).map(|text| (Severity::Info, text)),

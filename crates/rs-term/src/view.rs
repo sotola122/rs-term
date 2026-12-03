@@ -11,13 +11,13 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph, Widget, Wrap};
 use ratatui::Frame;
 use rs_term_core::{
-    line_to_viewport, AnsiName, CellColor, CursorKind, Rgb, ScreenCell, ScreenSnapshot,
+    line_to_viewport, AnsiName, CellColor, CursorKind, Highlight, Rgb, ScreenCell, ScreenSnapshot,
     TerminalPalette,
 };
 
 use crate::app::{App, ModalBody};
 use crate::keys::command_help;
-use crate::status::{status_line, ELLIPSIS};
+use crate::status::{status_line, StatusView, ELLIPSIS};
 
 /// The help overlay. The command lines come from the command table.
 pub static HELP: LazyLock<String> = LazyLock::new(|| {
@@ -39,7 +39,14 @@ Esc closes this (Up / Down scroll on a small screen)
 /// Draws the whole screen. Returns the style the host terminal's cursor must
 /// have when it was placed in the terminal pane (see [`cursor_mode`]), `None`
 /// when it stays hidden.
+#[cfg(test)]
 pub fn draw(frame: &mut Frame, app: &App) -> Option<SetCursorStyle> {
+    draw_with(frame, app, &app.status_view())
+}
+
+/// [`draw`] with the status line the caller already built, so the loop builds
+/// it once per frame.
+pub fn draw_with(frame: &mut Frame, app: &App, status: &StatusView) -> Option<SetCursorStyle> {
     let area = frame.area();
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
     let help = app.show_help();
@@ -54,7 +61,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> Option<SetCursorStyle> {
         chunks[0],
     );
     frame.render_widget(
-        Paragraph::new(status_line(&app.status_view(), chunks[1].width)),
+        Paragraph::new(status_line(status, chunks[1].width)),
         chunks[1],
     );
     if help {
@@ -136,47 +143,58 @@ struct TerminalPane<'a> {
 
 impl Widget for TerminalPane<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let snap = self.app.snapshot();
-        let mode = cursor_mode(&snap, self.overlay);
-        if let CursorMode::Host(style) = mode {
-            *self.host = host_position(&snap, area).map(|position| HostCursor { position, style });
-        }
-        let palette = effective_palette(self.app.palette(), &snap);
-        let bg = palette.background;
-        let fg = palette.foreground;
-        buf.set_style(
-            area,
-            Style::default()
-                .fg(Color::Rgb(fg.r, fg.g, fg.b))
-                .bg(Color::Rgb(bg.r, bg.g, bg.b)),
-        );
-        let rows = (area.height as usize).min(snap.rows);
-        let cols = (area.width as usize).min(snap.columns);
-        for row in 0..rows {
-            let mut col = 0;
-            while col < cols {
-                let cell = &snap.cells[row * snap.columns + col];
-                if cell.width == 0 {
-                    col += 1;
-                    continue;
-                }
-                let width = (cell.width as usize).max(1);
-                let style = cell_style(cell, &snap, row, col, &palette, mode);
-                let text = if cell.text.is_empty() {
-                    " "
-                } else {
-                    cell.text.as_str()
-                };
-                put_cell(
-                    buf,
-                    area.x + col as u16,
-                    area.y + row as u16,
-                    text,
-                    width,
-                    style,
-                );
-                col += width;
+        let Self { app, overlay, host } = self;
+        app.with_snapshot(|snap| render_pane(snap, app.palette(), overlay, area, buf, host));
+    }
+}
+
+fn render_pane(
+    snap: &ScreenSnapshot,
+    theme: &TerminalPalette,
+    overlay: bool,
+    area: Rect,
+    buf: &mut Buffer,
+    host: &mut Option<HostCursor>,
+) {
+    let mode = cursor_mode(snap, overlay);
+    if let CursorMode::Host(style) = mode {
+        *host = host_position(snap, area).map(|position| HostCursor { position, style });
+    }
+    let palette = effective_palette(theme, snap);
+    let bg = palette.background;
+    let fg = palette.foreground;
+    buf.set_style(
+        area,
+        Style::default()
+            .fg(Color::Rgb(fg.r, fg.g, fg.b))
+            .bg(Color::Rgb(bg.r, bg.g, bg.b)),
+    );
+    let rows = (area.height as usize).min(snap.rows);
+    let cols = (area.width as usize).min(snap.columns);
+    for row in 0..rows {
+        let mut col = 0;
+        while col < cols {
+            let cell = &snap.cells[row * snap.columns + col];
+            if cell.width == 0 {
+                col += 1;
+                continue;
             }
+            let width = (cell.width as usize).max(1);
+            let style = cell_style(cell, snap, row, col, &palette, mode);
+            let text = if cell.text.is_empty() {
+                " "
+            } else {
+                cell.text.as_str()
+            };
+            put_cell(
+                buf,
+                area.x + col as u16,
+                area.y + row as u16,
+                text,
+                width,
+                style,
+            );
+            col += width;
         }
     }
 }
@@ -224,6 +242,12 @@ fn cell_style(
     }
     if cell.selected {
         bg = palette.selection;
+    } else {
+        match cell.highlight {
+            Highlight::None => {}
+            Highlight::Match => bg = blend(bg, palette.selection),
+            Highlight::Current => bg = palette.selection,
+        }
     }
     let mut style = Style::default().fg(rgb_color(fg)).bg(rgb_color(bg));
     for (on, modifier) in [
@@ -333,6 +357,16 @@ fn indexed(index: u8, palette: &TerminalPalette) -> Rgb {
 
 fn rgb_color(rgb: Rgb) -> Color {
     Color::Rgb(rgb.r, rgb.g, rgb.b)
+}
+
+/// Halfway between two colors.
+fn blend(a: Rgb, b: Rgb) -> Rgb {
+    let mid = |a: u8, b: u8| ((a as u16 + b as u16) / 2) as u8;
+    Rgb {
+        r: mid(a.r, b.r),
+        g: mid(a.g, b.g),
+        b: mid(a.b, b.b),
+    }
 }
 
 /// The boxes are drawn in the theme's default colors, so they stay readable
@@ -637,6 +671,7 @@ mod tests {
             bg: CellColor::Named(AnsiName::Background),
             flags: CellFlags::default(),
             selected: false,
+            highlight: Highlight::None,
         }
     }
 
@@ -676,6 +711,44 @@ mod tests {
             &palette,
             cursor_mode(snap, true),
         )
+    }
+
+    #[test]
+    fn a_match_is_halfway_to_the_selection_color_and_the_current_one_is_the_selection() {
+        let theme = default_palette();
+        let mut snap = snapshot(ScreenCursor {
+            visible: false,
+            ..cursor(CursorKind::Block)
+        });
+        snap.cells[0].highlight = Highlight::Current;
+        snap.cells[1].highlight = Highlight::Match;
+        assert_eq!(style_at(&snap, 0).bg, Some(rgb_color(theme.selection)));
+        let blended = style_at(&snap, 1).bg;
+        assert_eq!(
+            blended,
+            Some(rgb_color(blend(theme.background, theme.selection)))
+        );
+        assert_ne!(blended, Some(rgb_color(theme.selection)));
+        assert_ne!(blended, Some(rgb_color(theme.background)));
+        // A selection wins over a match.
+        snap.cells[1].selected = true;
+        assert_eq!(style_at(&snap, 1).bg, Some(rgb_color(theme.selection)));
+    }
+
+    #[test]
+    fn the_pane_paints_the_highlighted_cells_only() {
+        let theme = default_palette();
+        let mut snap = snapshot(ScreenCursor {
+            visible: false,
+            ..cursor(CursorKind::Block)
+        });
+        snap.cells[1].highlight = Highlight::Current;
+        let area = Rect::new(0, 0, 2, 1);
+        let mut buf = Buffer::empty(area);
+        render_pane(&snap, &theme, false, area, &mut buf, &mut None);
+        assert_eq!(buf[(0, 0)].style().bg, Some(rgb_color(theme.background)));
+        assert_eq!(buf[(1, 0)].style().bg, Some(rgb_color(theme.selection)));
+        assert_eq!(buf[(1, 0)].symbol(), "b");
     }
 
     #[test]

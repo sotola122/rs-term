@@ -27,10 +27,12 @@ use crate::codec::{self, Newline, PastePiece, SessionEncoding};
 use crate::config::BackspaceKey;
 use crate::error::{LogError, OpenError, PortError, SessionError};
 use crate::log::{LogCommand, LogEngine, LogSession};
-use crate::screen::{DeviceEvents, Screen, ScreenSnapshot, TermModes, TextAtom};
+use crate::screen::{
+    DeviceEvents, Screen, ScreenSnapshot, SearchStatus, TermModes, TextAtom, Viewport,
+};
 #[cfg(test)]
 use crate::serial::PortIo;
-use crate::serial::{self, Command, SerialParams, WorkerHandle};
+use crate::serial::{self, Command, ModemLines, SerialParams, WorkerHandle};
 use crate::theme::{default_palette, TerminalPalette};
 
 mod input;
@@ -158,6 +160,8 @@ pub struct Session {
     rx_tap: Option<String>,
     /// Raw received bytes for `take_raw_rx`, while a transfer owns the line.
     raw_capture: Option<Vec<u8>>,
+    /// The input modem lines last reported by the open port.
+    modem: Option<ModemLines>,
 }
 
 impl Session {
@@ -194,6 +198,7 @@ impl Session {
             device: DeviceEvents::default(),
             rx_tap: None,
             raw_capture: None,
+            modem: None,
         }
     }
 
@@ -558,7 +563,14 @@ impl Session {
             }
             IoEvent::CommandFailed(error) => self.note_command_failed(error),
             IoEvent::ApplyFailed(error) => self.note_apply_failed(error),
+            IoEvent::ModemLines(lines) => self.modem = Some(lines),
         }
+    }
+
+    /// The input modem lines of the open port (CTS, DSR, CD, RI). `None`
+    /// while disconnected or when the port has no modem lines to read.
+    pub fn modem_lines(&self) -> Option<ModemLines> {
+        self.modem
     }
 
     /// Stop the port thread and keep the link as `note_port_lost` left it
@@ -746,6 +758,48 @@ impl Session {
         self.screen.snapshot()
     }
 
+    /// Fill `out` with the viewport, reusing what it holds (no allocation at
+    /// a steady screen size). What a frame should call.
+    pub fn snapshot_into(&self, out: &mut ScreenSnapshot) {
+        self.screen.snapshot_into(out);
+    }
+
+    /// Size and scroll position of the viewport; cheaper than a snapshot.
+    pub fn viewport(&self) -> Viewport {
+        self.screen.viewport()
+    }
+
+    /// Search the scrollback and the screen (`re:` starts a regular
+    /// expression, anything else is literal text; case is ignored) and move
+    /// to the newest match. The error is for the status line.
+    pub fn search_start(&mut self, query: &str) -> Result<SearchStatus, String> {
+        self.screen.search_start(query)
+    }
+
+    /// Move to the next older (`older`) or newer match.
+    pub fn search_step(&mut self, older: bool) -> Option<SearchStatus> {
+        self.screen.search_step(older)
+    }
+
+    /// Drop the search and its highlights.
+    pub fn search_clear(&mut self) {
+        self.screen.search_clear();
+    }
+
+    pub fn search_status(&self) -> Option<SearchStatus> {
+        self.screen.search_status()
+    }
+
+    /// Output arrived since the matches were found.
+    pub fn search_stale(&self) -> bool {
+        self.screen.search_stale()
+    }
+
+    /// Search again over the grid as it is now.
+    pub fn search_refresh(&mut self) {
+        self.screen.search_refresh();
+    }
+
     /// The terminal modes that decide what keys, mouse and focus send.
     pub fn modes(&self) -> TermModes {
         self.screen.modes()
@@ -872,6 +926,33 @@ impl Session {
         Ok(queued)
     }
 
+    /// Send `text` in the session encoding exactly as written, for macros:
+    /// no newline translation and no bracketed-paste markers, so a CR stays a
+    /// CR. `newline` adds the transmit newline. Paced like `send_paced`
+    /// (both delays zero is a plain write), with local echo. Returns the
+    /// bytes queued.
+    pub fn send_literal(
+        &mut self,
+        text: &str,
+        newline: bool,
+        char_delay: Duration,
+        line_delay: Duration,
+    ) -> Result<usize, SessionError> {
+        let mut bytes =
+            codec::encode(self.encoding, text).map_err(|ch| SessionError::Unmappable { ch })?;
+        if newline {
+            bytes.extend_from_slice(codec::transmit_newline(self.newline.transmit));
+        }
+        let queued = self.send_paced(bytes, char_delay, line_delay)?;
+        if self.local_echo {
+            self.screen.echo_text(text);
+            if newline {
+                self.screen.echo_newline();
+            }
+        }
+        Ok(queued)
+    }
+
     /// The bytes `text` becomes on the wire (session encoding, transmit
     /// newline, bracketed-paste markers when the screen asked for them) and
     /// what local echo shows for it.
@@ -960,6 +1041,7 @@ impl Session {
     /// the thread sees `Shutdown`, or the command channel disconnect, and
     /// returns; `tick` joins it. Commands held back for it are dropped.
     fn stop_worker(&mut self) {
+        self.modem = None;
         let Some(worker) = self.worker.take() else {
             return;
         };

@@ -1,20 +1,97 @@
 //! The control endpoint other processes use to drive this one.
 
-use rs_term_core::Message;
+use rs_term_core::{Input, Link, Message};
 
-use super::App;
+use crate::control::{Action, Endpoint, Host, Reply};
+
+use super::format::{frame_text, log_word};
+use super::settings::combine_startup;
+use super::{App, BREAK_HOLD};
 
 impl App {
-    /// Opens the endpoint called `name` (`--control` or `control.name`).
+    /// Opens the endpoint called `name` (`--control` or `control.name`) and
+    /// turns the receive tap on for it. A failure goes to the status line.
     pub(super) fn open_control(&mut self, name: String) {
-        self.session.set_message(Message::warn(format!(
-            "Not available yet: control endpoint {name}"
-        )));
+        let endpoint = match Endpoint::named(&name) {
+            Ok(endpoint) => endpoint,
+            Err(rule) => return self.control_failed(rule),
+        };
+        match Host::start(endpoint) {
+            Ok(host) => {
+                self.session.set_rx_tap(true);
+                self.control = Some(host);
+            }
+            Err(error) => self.control_failed(format!("Control endpoint {name}: {error}")),
+        }
+    }
+
+    /// Keeps the other startup messages on screen next to the failure.
+    fn control_failed(&mut self, text: String) {
+        let messages = self.startup.take().into_iter();
+        let all = messages.chain([Message::error(text)]).collect();
+        self.startup = combine_startup(all);
+        if let Some(message) = &self.startup {
+            self.session.set_message(message.clone());
+        }
     }
 
     /// Serves the control endpoint once per loop with the text received
     /// since the last loop. True when the screen should be redrawn.
-    pub(super) fn control_tick(&mut self, _received: &str) -> bool {
-        false
+    pub(super) fn control_tick(&mut self, received: &str) -> bool {
+        let Some(host) = &self.control else {
+            return false;
+        };
+        host.publish(received);
+        let jobs = host.take_jobs();
+        let acted = !jobs.is_empty();
+        for job in jobs {
+            let reply = self.control_reply(&job.action);
+            job.answer(reply);
+        }
+        acted
+    }
+
+    fn control_reply(&mut self, action: &Action) -> Reply {
+        let sent = match action {
+            Action::Send(text) => self.send_text(text).map(|_| ()),
+            Action::SendLn(text) => self.send_text(&format!("{text}\n")).map(|_| ()),
+            Action::SendHex(bytes) => self.session.apply_input(Input::Bytes(bytes.clone())),
+            Action::Break => self.session.apply_input(Input::Break { hold: BREAK_HOLD }),
+            Action::Status => return Reply::Ok(self.control_status()),
+        };
+        match sent {
+            Ok(()) => Reply::ok(),
+            Err(error) => Reply::err(error.to_string()),
+        }
+    }
+
+    /// The `status` reply: one `key: value` per line.
+    fn control_status(&self) -> String {
+        let params = self.session.params();
+        let port = if params.path.is_empty() {
+            "none"
+        } else {
+            &params.path
+        };
+        let log = log_word(self.session.log_state());
+        format!(
+            "port: {port}\nlink: {}\nserial: {}\nencoding: {}\nrx: {}\ntx: {}\nlog: {}\n",
+            link_word(self.session.link()),
+            frame_text(params),
+            self.session.encoding().label(),
+            self.session.rx_bytes(),
+            self.session.tx_bytes(),
+            log.trim_start_matches("LOG "),
+        )
+    }
+}
+
+fn link_word(link: &Link) -> &'static str {
+    match link {
+        Link::Disconnected => "disconnected",
+        Link::Opening { .. } => "opening",
+        Link::Waiting { .. } => "waiting",
+        Link::Open { .. } => "open",
+        Link::Lost { .. } => "lost",
     }
 }

@@ -11,7 +11,7 @@ use futures_channel::mpsc as async_mpsc;
 use crate::error::{PortError, SessionError};
 use crate::IoEvent;
 
-use super::{PortIo, SerialParams, MAX_PENDING};
+use super::{ModemLines, PortIo, SerialParams, MAX_PENDING};
 
 /// 256 chunks of `MAX_CHUNK` is about 1 MiB waiting for the UI.
 const DATA_DEPTH: usize = 256;
@@ -30,6 +30,8 @@ const WRITE_CHUNK: usize = 512;
 const PUMP_BUDGET: Duration = Duration::from_millis(10);
 /// Commands the session may hold back while the command channel is full.
 const BACKLOG_COMMANDS: usize = 256;
+/// How often the input modem lines are read while the port is open.
+pub(super) const MODEM_POLL: Duration = Duration::from_millis(250);
 
 pub(crate) enum Command {
     /// One whole `Input`. The thread writes it in pieces; a paste is never
@@ -598,6 +600,45 @@ fn pump_paced(ctx: &mut IoCtx<'_>, out: &mut Outlet) {
     }
 }
 
+/// Watches the input modem lines from the port thread, between reads.
+pub(super) struct ModemPoll {
+    /// Earliest time of the next look. The first one is due at once.
+    next_at: Instant,
+    last: Option<ModemLines>,
+    /// The port cannot report its lines (or failed to): stop asking.
+    off: bool,
+}
+
+impl ModemPoll {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            next_at: now,
+            last: None,
+            off: false,
+        }
+    }
+
+    /// Read the lines when due. `Some` is a state that differs from the
+    /// last one reported. The read itself is a few ioctls and never waits.
+    pub(super) fn poll(&mut self, now: Instant, port: &mut dyn PortIo) -> Option<ModemLines> {
+        if self.off || now < self.next_at {
+            return None;
+        }
+        self.next_at = now + MODEM_POLL;
+        match port.modem_lines() {
+            Ok(lines) if self.last != Some(lines) => {
+                self.last = Some(lines);
+                Some(lines)
+            }
+            Ok(_) => None,
+            Err(_) => {
+                self.off = true;
+                None
+            }
+        }
+    }
+}
+
 fn worker_loop(
     mut port: Box<dyn PortIo>,
     mut out: Outlet,
@@ -606,6 +647,7 @@ fn worker_loop(
 ) {
     let mut buffer = [0u8; MAX_CHUNK];
     let mut tx = Tx::new(generation);
+    let mut modem = ModemPoll::new(Instant::now());
     loop {
         let mut read_was_idle = false;
         let wanted = tx.wanted_timeout(Instant::now());
@@ -671,6 +713,9 @@ fn worker_loop(
             tx: &mut tx,
         };
         pump_tx(&mut ctx, &mut out);
+        if let Some(lines) = modem.poll(Instant::now(), port.as_mut()) {
+            out.status(IoEvent::ModemLines(lines));
+        }
 
         if read_was_idle && !saw_command && !tx.has_ready_work(Instant::now()) {
             // A real port already blocked inside `read` for `read_timeout`.

@@ -2492,3 +2492,50 @@ fn a_theme_switch_changes_the_answer_to_a_color_query() {
         b"\x1b]11;rgb:ffff/ffff/ffff\x07".to_vec()
     );
 }
+
+/// A port that reports fixed modem lines and has nothing to read.
+struct LinesPort(crate::serial::ModemLines);
+
+impl PortIo for LinesPort {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        thread::sleep(Duration::from_millis(2));
+        Err(io::ErrorKind::TimedOut.into())
+    }
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn apply(&mut self, _: &SerialParams) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn set_break(&mut self, _: bool) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn modem_lines(&mut self) -> Result<crate::serial::ModemLines, PortError> {
+        Ok(self.0)
+    }
+}
+
+#[test]
+fn the_modem_lines_are_known_only_while_the_port_reports_them() {
+    let lines = crate::serial::ModemLines {
+        cts: true,
+        dsr: false,
+        cd: true,
+        ri: false,
+    };
+    let mut session = session();
+    assert_eq!(session.modem_lines(), None, "disconnected");
+    let open: SharedOpen = Box::new(move |_| Ok(Box::new(LinesPort(lines))));
+    let mut rx = session.connect_with(SerialParams::default(), open).unwrap();
+    assert_eq!(session.modem_lines(), None, "nothing reported yet");
+    pump_events(&mut session, &mut rx, |s| s.modem_lines().is_some());
+    assert_eq!(session.modem_lines(), Some(lines));
+    session.disconnect();
+    assert_eq!(session.modem_lines(), None);
+
+    // A lost port forgets them too.
+    session.apply_event(IoEvent::ModemLines(lines));
+    assert_eq!(session.modem_lines(), Some(lines));
+    session.apply_event(IoEvent::PortLost(PortError::Closed));
+    assert_eq!(session.modem_lines(), None);
+}

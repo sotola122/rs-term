@@ -9,6 +9,11 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod block;
+mod receiver;
+mod sender;
+#[cfg(test)]
+mod tests;
 mod xmodem;
 mod ymodem;
 mod zmodem;
@@ -55,6 +60,29 @@ pub enum TransferStatus {
     Done(String),
     /// Ended with an error or a cancel from either side.
     Failed(String),
+}
+
+/// Starts a transfer. The protocol's first bytes (the receiver's start
+/// character) are ready in `take_output`. Fails when the job cannot start:
+/// a file to send is missing, the file to receive exists, the directory is
+/// not there, or the protocol cannot carry the job (XMODEM sends one file).
+pub fn start(
+    protocol: Protocol,
+    job: TransferJob,
+    now: Instant,
+) -> Result<Box<dyn Transfer>, String> {
+    match (protocol, job) {
+        (Protocol::Xmodem | Protocol::Xmodem1k, TransferJob::Send { files }) => {
+            xmodem::sender(protocol == Protocol::Xmodem1k, files, now)
+        }
+        (Protocol::Xmodem | Protocol::Xmodem1k, TransferJob::Receive { target }) => {
+            xmodem::receiver(target, now)
+        }
+        (Protocol::Ymodem, TransferJob::Send { files }) => ymodem::sender(files, now),
+        (Protocol::Ymodem, TransferJob::Receive { target }) => ymodem::receiver(target, now),
+        (Protocol::Zmodem, TransferJob::Send { files }) => zmodem::sender(files, now),
+        (Protocol::Zmodem, TransferJob::Receive { target }) => zmodem::receiver(target, now),
+    }
 }
 
 /// One running transfer.

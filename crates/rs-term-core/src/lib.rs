@@ -6,6 +6,7 @@ mod codec;
 mod config;
 mod error;
 mod log;
+mod macros;
 mod screen;
 mod serial;
 mod session;
@@ -30,14 +31,16 @@ pub use log::{
     expand_log_name, port_token, suggested_binary_log_path, suggested_log_path, validate_log_name,
     LogCommand, LogSession, LogTarget, Rotate, Timestamp,
 };
+pub use macros::{MacroAction, MacroEngine, MacroError};
 pub use screen::{
     ambiguous_wide_auto, AmbiguousWidth, AnsiName, CellColor, CellFlags, ConsoleEnv, CursorKind,
-    DeviceEvents, MouseEncoding, MouseMode, Rgb, ScreenCell, ScreenCursor, ScreenSnapshot,
-    TermModes,
+    DeviceEvents, Highlight, MouseEncoding, MouseMode, Rgb, ScreenCell, ScreenCursor,
+    ScreenSnapshot, SearchStatus, TermModes, Viewport,
 };
 pub use serial::{
-    list_ports, parse_switch, port_in_use_by_other, DataBits, Flow, InUse, Parity, PortInfo,
-    PortKind, SerialParams, StopBits, UsbIdentity, MAX_PENDING, READ_TIMEOUT, WRITE_TIMEOUT,
+    list_ports, parse_switch, port_in_use_by_other, DataBits, Flow, InUse, ModemLines, Parity,
+    PortInfo, PortKind, SerialParams, StopBits, UsbIdentity, MAX_PENDING, READ_TIMEOUT,
+    WRITE_TIMEOUT,
 };
 pub use session::{
     encode_key, encode_mouse, focus_report, line_to_viewport, viewport_to_line, Direction, EventRx,
@@ -45,4 +48,4 @@ pub use session::{
     MouseReport, OpenedPort, PendingOpen, ReconnectPolicy, ScreenConfig, Session, SessionConfig,
     Severity, WaitReason,
 };
-pub use transfer::{Protocol, Transfer, TransferJob, TransferProgress, TransferStatus};
+pub use transfer::{start, Protocol, Transfer, TransferJob, TransferProgress, TransferStatus};
