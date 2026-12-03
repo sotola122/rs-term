@@ -1,7 +1,7 @@
 //! Crossterm keys to session input, and the prefix-key state machine.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use rs_term_core::{encode_key, Direction, Input, KeyInput};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+use rs_term_core::{encode_key, Direction, Input, KeyInput, KeypadKey, Modifiers};
 
 /// Ctrl plus an ASCII letter (stored lowercase), `\` or `]`. Default is
 /// Ctrl+A. `cli::parse_prefix` is the only place that builds a non-default one.
@@ -192,7 +192,10 @@ pub enum Action {
     Ignore,
 }
 
-pub fn classify(key: &KeyEvent, prefix: Prefix, focus: Focus) -> Action {
+/// What a key does. `alt_screen` is whether the device is on the alternate
+/// screen: there, plain PgUp / PgDn belong to the device (Shift+PgUp /
+/// PgDn still scroll the scrollback).
+pub fn classify(key: &KeyEvent, prefix: Prefix, focus: Focus, alt_screen: bool) -> Action {
     if key.kind == KeyEventKind::Release {
         return Action::Ignore;
     }
@@ -215,7 +218,9 @@ pub fn classify(key: &KeyEvent, prefix: Prefix, focus: Focus) -> Action {
             if is_prefix(key, prefix) {
                 return Action::ArmPrefix;
             }
-            if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                && scrolls_scrollback(key.modifiers, alt_screen)
+            {
                 return Action::Scroll {
                     up: key.code == KeyCode::PageUp,
                     page: true,
@@ -229,36 +234,88 @@ pub fn classify(key: &KeyEvent, prefix: Prefix, focus: Focus) -> Action {
     }
 }
 
+/// Shift+PgUp / PgDn scroll the scrollback. Plain ones do too, except on
+/// the alternate screen. With Ctrl or Alt they go to the device.
+fn scrolls_scrollback(modifiers: KeyModifiers, alt_screen: bool) -> bool {
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        return true;
+    }
+    !alt_screen && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// The keypad key a character or Enter stands for.
+fn keypad_key(code: KeyCode) -> Option<KeypadKey> {
+    Some(match code {
+        KeyCode::Char(digit @ '0'..='9') => KeypadKey::Digit(digit as u8 - b'0'),
+        KeyCode::Char('.') => KeypadKey::Decimal,
+        KeyCode::Char('+') => KeypadKey::Plus,
+        KeyCode::Char('-') => KeypadKey::Minus,
+        KeyCode::Char('*') => KeypadKey::Multiply,
+        KeyCode::Char('/') => KeypadKey::Divide,
+        KeyCode::Enter => KeypadKey::Enter,
+        _ => return None,
+    })
+}
+
+/// A key as session input. Navigation and function keys carry every
+/// modifier; Alt on any other key is an `ESC` prefix; Ctrl on a character
+/// is its control code; Shift on a character is already in the character.
 pub fn key_to_input(key: &KeyEvent) -> Option<Input> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let mods = Modifiers {
+        shift: key.modifiers.contains(KeyModifiers::SHIFT),
+        alt: key.modifiers.contains(KeyModifiers::ALT),
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+    };
+    let alt_only = Modifiers {
+        shift: false,
+        ctrl: false,
+        ..mods
+    };
+    // Only the kitty keyboard protocol reports the keypad apart.
+    if key.state.contains(KeyEventState::KEYPAD) && !mods.ctrl && !mods.alt {
+        if let Some(keypad) = keypad_key(key.code) {
+            return Some(Input::Key(KeyInput::Keypad(keypad)));
+        }
+    }
     let input = match key.code {
-        KeyCode::Enter => KeyInput::Enter,
-        KeyCode::Backspace => KeyInput::Backspace,
-        KeyCode::Tab if !ctrl && !alt => KeyInput::Tab,
-        KeyCode::Esc => KeyInput::Escape,
-        KeyCode::Delete => KeyInput::Delete,
-        KeyCode::Home => KeyInput::Home,
-        KeyCode::End => KeyInput::End,
-        KeyCode::Up => KeyInput::Arrow(Direction::Up),
-        KeyCode::Down => KeyInput::Arrow(Direction::Down),
-        KeyCode::Left => KeyInput::Arrow(Direction::Left),
-        KeyCode::Right => KeyInput::Arrow(Direction::Right),
-        KeyCode::F(n) if (1..=12).contains(&n) => KeyInput::Function(n),
-        KeyCode::Char(ch) if alt && !ctrl => KeyInput::Alt(ch),
-        KeyCode::Char(ch) if ctrl => KeyInput::Ctrl(ch),
-        KeyCode::Char(ch) if !ctrl => KeyInput::Char(ch),
+        KeyCode::Enter => KeyInput::Enter.with_mods(alt_only),
+        KeyCode::Backspace => KeyInput::Backspace.with_mods(alt_only),
+        KeyCode::Esc => KeyInput::Escape.with_mods(alt_only),
+        KeyCode::Tab if mods.ctrl => return None,
+        KeyCode::Tab if mods.shift => KeyInput::BackTab.with_mods(alt_only),
+        KeyCode::Tab => KeyInput::Tab.with_mods(alt_only),
+        KeyCode::BackTab => KeyInput::BackTab.with_mods(alt_only),
+        KeyCode::Delete => KeyInput::Delete.with_mods(mods),
+        KeyCode::Insert => KeyInput::Insert.with_mods(mods),
+        KeyCode::Home => KeyInput::Home.with_mods(mods),
+        KeyCode::End => KeyInput::End.with_mods(mods),
+        KeyCode::PageUp => KeyInput::PageUp.with_mods(mods),
+        KeyCode::PageDown => KeyInput::PageDown.with_mods(mods),
+        KeyCode::Up => KeyInput::Arrow(Direction::Up).with_mods(mods),
+        KeyCode::Down => KeyInput::Arrow(Direction::Down).with_mods(mods),
+        KeyCode::Left => KeyInput::Arrow(Direction::Left).with_mods(mods),
+        KeyCode::Right => KeyInput::Arrow(Direction::Right).with_mods(mods),
+        KeyCode::F(n) if (1..=20).contains(&n) => KeyInput::Function(n).with_mods(mods),
+        KeyCode::Char(ch) if mods.ctrl => KeyInput::Ctrl(ch).with_mods(alt_only),
+        KeyCode::Char(ch) if mods.alt => KeyInput::Alt(ch),
+        KeyCode::Char(ch) => KeyInput::Char(ch),
         _ => return None,
     };
     Some(Input::Key(input))
 }
 
+/// The key after the prefix: a command. A Ctrl or Alt key that is not the
+/// prefix goes to the port as it is; any other key that is no command is
+/// dropped.
 fn prefix_action(key: &KeyEvent, prefix: Prefix) -> Action {
     if is_prefix(key, prefix) {
         return Action::LiteralPrefix;
     }
-    if key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
-        return Action::Ignore;
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return key_to_input(key).map_or(Action::Ignore, Action::Input);
     }
     let ch = match key.code {
         KeyCode::Esc => ESC_KEY,
@@ -310,6 +367,7 @@ mod tests {
             &key(KeyCode::Up, KeyModifiers::empty()),
             prefix,
             Focus::Terminal,
+            false,
         );
         let Action::Input(input) = up else {
             panic!("up: {up:?}");
@@ -320,6 +378,7 @@ mod tests {
             &key(KeyCode::F(1), KeyModifiers::empty()),
             prefix,
             Focus::Terminal,
+            false,
         );
         let Action::Input(input) = f1 else {
             panic!("f1: {f1:?}");
@@ -330,6 +389,7 @@ mod tests {
             &key(KeyCode::Char('c'), KeyModifiers::CONTROL),
             prefix,
             Focus::Terminal,
+            false,
         );
         let Action::Input(input) = ctrl_c else {
             panic!("ctrl-c: {ctrl_c:?}");
@@ -340,6 +400,7 @@ mod tests {
             &key(KeyCode::Char('あ'), KeyModifiers::empty()),
             prefix,
             Focus::Terminal,
+            false,
         );
         let Action::Input(input) = kana else {
             panic!("kana: {kana:?}");
@@ -353,11 +414,11 @@ mod tests {
         let prefix = Prefix { ctrl: 'a' };
         let ctrl_a = key(KeyCode::Char('a'), KeyModifiers::CONTROL);
         assert_eq!(
-            classify(&ctrl_a, prefix, Focus::Terminal),
+            classify(&ctrl_a, prefix, Focus::Terminal, false),
             Action::ArmPrefix
         );
         assert_eq!(
-            classify(&ctrl_a, prefix, Focus::Prefix),
+            classify(&ctrl_a, prefix, Focus::Prefix, false),
             Action::LiteralPrefix
         );
         assert_eq!(encode_key(&KeyInput::Ctrl('a'), false).unwrap(), vec![0x01]);
@@ -366,7 +427,8 @@ mod tests {
             classify(
                 &key(KeyCode::Char('c'), KeyModifiers::empty()),
                 prefix,
-                Focus::Prefix
+                Focus::Prefix,
+                false
             ),
             Action::Run(Command::Connect)
         );
@@ -374,7 +436,8 @@ mod tests {
             classify(
                 &key(KeyCode::Char('q'), KeyModifiers::empty()),
                 prefix,
-                Focus::Prefix
+                Focus::Prefix,
+                false
             ),
             Action::Run(Command::Quit)
         );
@@ -382,7 +445,8 @@ mod tests {
             classify(
                 &key(KeyCode::Char('L'), KeyModifiers::SHIFT),
                 prefix,
-                Focus::Prefix
+                Focus::Prefix,
+                false
             ),
             Action::Run(Command::LogStop)
         );
@@ -390,7 +454,8 @@ mod tests {
             classify(
                 &key(KeyCode::Char('z'), KeyModifiers::empty()),
                 prefix,
-                Focus::Prefix
+                Focus::Prefix,
+                false
             ),
             Action::Ignore
         );
@@ -398,7 +463,8 @@ mod tests {
             classify(
                 &key(KeyCode::PageUp, KeyModifiers::empty()),
                 prefix,
-                Focus::Terminal
+                Focus::Terminal,
+                false
             ),
             Action::Scroll {
                 up: true,
@@ -409,7 +475,8 @@ mod tests {
             classify(
                 &key(KeyCode::PageDown, KeyModifiers::empty()),
                 prefix,
-                Focus::Terminal
+                Focus::Terminal,
+                false
             ),
             Action::Scroll {
                 up: false,
@@ -420,7 +487,8 @@ mod tests {
             classify(
                 &key(KeyCode::PageUp, KeyModifiers::SHIFT),
                 prefix,
-                Focus::Terminal
+                Focus::Terminal,
+                false
             ),
             Action::Scroll {
                 up: true,
@@ -430,13 +498,23 @@ mod tests {
 
         let mut release = ctrl_a;
         release.kind = KeyEventKind::Release;
-        assert_eq!(classify(&release, prefix, Focus::Terminal), Action::Ignore);
+        assert_eq!(
+            classify(&release, prefix, Focus::Terminal, false),
+            Action::Ignore
+        );
     }
 
     #[test]
     fn help_scrolls_with_up_down_and_pages() {
         let prefix = Prefix::default();
-        let scroll = |code| classify(&key(code, KeyModifiers::empty()), prefix, Focus::Help);
+        let scroll = |code| {
+            classify(
+                &key(code, KeyModifiers::empty()),
+                prefix,
+                Focus::Help,
+                false,
+            )
+        };
         assert_eq!(
             scroll(KeyCode::Up),
             Action::Scroll {
@@ -474,11 +552,11 @@ mod tests {
         assert!(is_prefix(&ctrl('4'), backslash));
         assert!(!is_prefix(&ctrl('5'), backslash));
         assert_eq!(
-            classify(&ctrl('\\'), backslash, Focus::Terminal),
+            classify(&ctrl('\\'), backslash, Focus::Terminal, false),
             Action::ArmPrefix
         );
         assert_eq!(
-            classify(&ctrl('\\'), backslash, Focus::Prefix),
+            classify(&ctrl('\\'), backslash, Focus::Prefix, false),
             Action::LiteralPrefix
         );
 
@@ -495,7 +573,12 @@ mod tests {
     }
 
     fn after_prefix(code: KeyCode, modifiers: KeyModifiers) -> Action {
-        classify(&key(code, modifiers), Prefix::default(), Focus::Prefix)
+        classify(
+            &key(code, modifiers),
+            Prefix::default(),
+            Focus::Prefix,
+            false,
+        )
     }
 
     #[test]
@@ -555,7 +638,35 @@ mod tests {
             Action::Run(Command::LogStart)
         );
         assert_eq!(
+            after_prefix(KeyCode::Char('z'), KeyModifiers::empty()),
+            Action::Ignore
+        );
+    }
+
+    #[test]
+    fn a_ctrl_or_alt_key_after_the_prefix_goes_to_the_port() {
+        assert_eq!(
             after_prefix(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Action::Input(Input::Key(KeyInput::Ctrl('c')))
+        );
+        assert_eq!(
+            after_prefix(KeyCode::Char('x'), KeyModifiers::ALT),
+            Action::Input(Input::Key(KeyInput::Alt('x')))
+        );
+        assert_eq!(
+            after_prefix(KeyCode::Left, KeyModifiers::CONTROL),
+            Action::Input(Input::Key(
+                KeyInput::Arrow(Direction::Left).with_mods(mods(false, false, true))
+            ))
+        );
+        // The prefix itself is still the literal prefix, and a Ctrl key
+        // without a mapping is dropped.
+        assert_eq!(
+            after_prefix(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            Action::LiteralPrefix
+        );
+        assert_eq!(
+            after_prefix(KeyCode::Tab, KeyModifiers::CONTROL),
             Action::Ignore
         );
     }
@@ -566,5 +677,150 @@ mod tests {
         assert_eq!(help.lines().count(), COMMANDS.len());
         assert!(help.contains("  Esc  cancel"), "{help}");
         assert!(help.contains("  B    start a binary log"), "{help}");
+    }
+
+    fn input(code: KeyCode, modifiers: KeyModifiers) -> Option<KeyInput> {
+        input_of(&key(code, modifiers))
+    }
+
+    fn input_of(event: &KeyEvent) -> Option<KeyInput> {
+        match key_to_input(event) {
+            Some(Input::Key(key)) => Some(key),
+            Some(other) => panic!("not a key: {other:?}"),
+            None => None,
+        }
+    }
+
+    fn mods(shift: bool, alt: bool, ctrl: bool) -> Modifiers {
+        Modifiers { shift, alt, ctrl }
+    }
+
+    #[test]
+    fn back_tab_insert_and_high_function_keys_are_mapped() {
+        let none = KeyModifiers::empty();
+        assert_eq!(
+            input(KeyCode::BackTab, KeyModifiers::SHIFT),
+            Some(KeyInput::BackTab)
+        );
+        assert_eq!(
+            input(KeyCode::Tab, KeyModifiers::SHIFT),
+            Some(KeyInput::BackTab)
+        );
+        assert_eq!(input(KeyCode::Tab, none), Some(KeyInput::Tab));
+        assert_eq!(input(KeyCode::Insert, none), Some(KeyInput::Insert));
+        assert_eq!(input(KeyCode::F(13), none), Some(KeyInput::Function(13)));
+        assert_eq!(input(KeyCode::F(20), none), Some(KeyInput::Function(20)));
+        assert_eq!(input(KeyCode::F(21), none), None);
+        let f13 = input(KeyCode::F(13), none).unwrap();
+        assert_eq!(encode_key(&f13, false).unwrap(), b"\x1b[25~");
+    }
+
+    #[test]
+    fn modifiers_ride_on_navigation_and_function_keys() {
+        let wire = |code, modifiers| encode_key(&input(code, modifiers).unwrap(), false).unwrap();
+        let ctrl_right = input(KeyCode::Right, KeyModifiers::CONTROL).unwrap();
+        assert_eq!(
+            ctrl_right,
+            KeyInput::Arrow(Direction::Right).with_mods(mods(false, false, true))
+        );
+        assert_eq!(wire(KeyCode::Right, KeyModifiers::CONTROL), b"\x1b[1;5C");
+        assert_eq!(wire(KeyCode::Left, KeyModifiers::ALT), b"\x1b[1;3D");
+        assert_eq!(wire(KeyCode::Delete, KeyModifiers::SHIFT), b"\x1b[3;2~");
+        assert_eq!(wire(KeyCode::Home, KeyModifiers::SHIFT), b"\x1b[1;2H");
+        assert_eq!(
+            wire(KeyCode::F(5), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            b"\x1b[15;6~"
+        );
+    }
+
+    #[test]
+    fn alt_prefixes_any_key_with_escape() {
+        let alt = KeyModifiers::ALT;
+        assert_eq!(input(KeyCode::Char('x'), alt), Some(KeyInput::Alt('x')));
+        assert_eq!(
+            input(KeyCode::Char('X'), alt | KeyModifiers::SHIFT),
+            Some(KeyInput::Alt('X'))
+        );
+        let backspace = input(KeyCode::Backspace, alt).unwrap();
+        assert_eq!(encode_key(&backspace, false).unwrap(), vec![0x1b, 0x08]);
+        assert_eq!(
+            input(KeyCode::Enter, alt),
+            Some(KeyInput::Enter.with_mods(mods(false, true, false)))
+        );
+        // Ctrl+Alt keeps the control code under the escape.
+        let ctrl_alt = input(KeyCode::Char('c'), alt | KeyModifiers::CONTROL).unwrap();
+        assert_eq!(encode_key(&ctrl_alt, false).unwrap(), vec![0x1b, 0x03]);
+        // Plain Ctrl on a character and Shift on Enter stay as before.
+        assert_eq!(
+            input(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(KeyInput::Ctrl('c'))
+        );
+        assert_eq!(
+            input(KeyCode::Enter, KeyModifiers::SHIFT),
+            Some(KeyInput::Enter)
+        );
+    }
+
+    #[test]
+    fn the_keypad_needs_the_keypad_state() {
+        let mut event = key(KeyCode::Char('5'), KeyModifiers::empty());
+        assert_eq!(input_of(&event), Some(KeyInput::Char('5')));
+        event.state = KeyEventState::KEYPAD;
+        assert_eq!(
+            input_of(&event),
+            Some(KeyInput::Keypad(KeypadKey::Digit(5)))
+        );
+        for (code, want) in [
+            (KeyCode::Char('.'), KeypadKey::Decimal),
+            (KeyCode::Char('+'), KeypadKey::Plus),
+            (KeyCode::Char('-'), KeypadKey::Minus),
+            (KeyCode::Char('*'), KeypadKey::Multiply),
+            (KeyCode::Char('/'), KeypadKey::Divide),
+            (KeyCode::Enter, KeypadKey::Enter),
+        ] {
+            event.code = code;
+            assert_eq!(input_of(&event), Some(KeyInput::Keypad(want)), "{code:?}");
+        }
+        // A keypad key that the terminal reports as navigation is navigation.
+        event.code = KeyCode::Home;
+        assert_eq!(input_of(&event), Some(KeyInput::Home));
+    }
+
+    fn page(modifiers: KeyModifiers, alt_screen: bool) -> Action {
+        classify(
+            &key(KeyCode::PageUp, modifiers),
+            Prefix::default(),
+            Focus::Terminal,
+            alt_screen,
+        )
+    }
+
+    #[test]
+    fn page_keys_scroll_unless_the_device_is_on_the_alternate_screen() {
+        let scroll_up = Action::Scroll {
+            up: true,
+            page: true,
+        };
+        let none = KeyModifiers::empty();
+        assert_eq!(page(none, false), scroll_up);
+        assert_eq!(page(KeyModifiers::SHIFT, false), scroll_up);
+        assert_eq!(page(KeyModifiers::SHIFT, true), scroll_up);
+        assert_eq!(
+            page(none, true),
+            Action::Input(Input::Key(KeyInput::PageUp))
+        );
+        let down = classify(
+            &key(KeyCode::PageDown, none),
+            Prefix::default(),
+            Focus::Terminal,
+            true,
+        );
+        assert_eq!(down, Action::Input(Input::Key(KeyInput::PageDown)));
+        // Ctrl+PgUp is for the device on both screens.
+        let ctrl = page(KeyModifiers::CONTROL, false);
+        let Action::Input(Input::Key(key)) = ctrl else {
+            panic!("ctrl+pgup: {ctrl:?}");
+        };
+        assert_eq!(encode_key(&key, false).unwrap(), b"\x1b[5;5~");
     }
 }

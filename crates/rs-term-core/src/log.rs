@@ -19,7 +19,9 @@ mod rotate;
 #[cfg(test)]
 mod tests;
 
-pub use naming::{expand_log_name, port_token, suggested_log_path, validate_log_name};
+pub use naming::{
+    expand_log_name, port_token, suggested_binary_log_path, suggested_log_path, validate_log_name,
+};
 use rotate::rotate_files;
 
 const FLUSH_EVERY: usize = 64 * 1024;
@@ -49,16 +51,9 @@ pub enum LogTarget {
         path: PathBuf,
         append: bool,
         rotate: Rotate,
-        encoding: LogEncoding,
         plain: bool,
-        bom: bool,
         timestamp: Option<Timestamp>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogEncoding {
-    Utf8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +85,8 @@ pub(crate) struct LogEngine {
     written: u64,
     last_flushed: u64,
     at_line_start: bool,
+    /// The time source of the line timestamps; tests replace it.
+    clock: fn() -> DateTime<Local>,
 }
 
 impl Default for LogEngine {
@@ -103,6 +100,7 @@ impl Default for LogEngine {
             written: 0,
             last_flushed: 0,
             at_line_start: true,
+            clock: Local::now,
         }
     }
 }
@@ -195,7 +193,7 @@ impl LogEngine {
     fn write_char(&mut self, out: &mut Vec<u8>, ch: char, timestamp: Option<Timestamp>) {
         if self.at_line_start {
             if timestamp == Some(Timestamp::LocalFixed) {
-                out.extend(local_stamp(Local::now()).as_bytes());
+                out.extend(local_stamp((self.clock)()).as_bytes());
             }
             self.at_line_start = false;
         }
@@ -285,11 +283,8 @@ impl LogEngine {
             LogSession::Running(target) => target_rotate(target).max_bytes,
             _ => return false,
         };
-        self.written
-            .saturating_add(self.buffer.len() as u64)
-            .saturating_add(incoming)
-            > max
-            && self.written > 0
+        let pending = self.written.saturating_add(self.buffer.len() as u64);
+        pending > 0 && pending.saturating_add(incoming) > max
     }
 
     fn flush_if_full(&mut self) {

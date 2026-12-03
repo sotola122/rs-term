@@ -461,3 +461,28 @@ fn modes_follow_the_private_mode_sequences() {
     screen.apply_bytes(b"\x1b[?1l\x1b>\x1b[?1004l\x1b[?2004l\x1b[?1003l\x1b[?1005l");
     assert_eq!(screen.modes(), TermModes::default());
 }
+
+#[test]
+fn alt_screen_mode_follows_the_alternate_screen_sequences() {
+    let mut screen = screen();
+    assert!(!screen.modes().alt_screen);
+    screen.apply_bytes(b"\x1b[?1049h");
+    assert!(screen.modes().alt_screen);
+    screen.apply_bytes(b"\x1b[?1049l");
+    assert!(!screen.modes().alt_screen);
+}
+
+#[test]
+fn a_new_palette_answers_the_color_queries_that_follow() {
+    let light = crate::theme::palette_by_name("light").unwrap();
+    let mut screen = screen();
+    screen.set_palette(light.clone());
+    let outcome = screen.apply_bytes(b"\x1b]11;?\x07\x1b]10;?\x07");
+    assert_eq!(
+        outcome.replies,
+        vec![
+            format!("\x1b]11;{}\x07", xterm_rgb(light.background)).into_bytes(),
+            format!("\x1b]10;{}\x07", xterm_rgb(light.foreground)).into_bytes(),
+        ]
+    );
+}

@@ -2,7 +2,8 @@
 //!
 //! Every table and key is optional; an omitted one takes the built-in default.
 //! A schema other than 1, an unknown key, a syntax error, or an out-of-range
-//! number rejects the whole file. The file is not rewritten here.
+//! number rejects the whole file. Only `save_settings_values` writes it (the
+//! `W` command), and it edits in place.
 //! An unknown `terminal.palette` is an error too.
 //!
 //! Tables: `[serial]` (port parameters, reconnect and release timing),
@@ -13,6 +14,10 @@
 //!
 //! The GUI-era keys the TUI never used (`serial.reopen_on_start`,
 //! `terminal.font_*`, the `[ui]` and `[layout]` tables) are ignored silently.
+
+mod save;
+
+pub use save::{save_settings_values, SavedValues};
 
 use std::fs;
 use std::ops::RangeInclusive;

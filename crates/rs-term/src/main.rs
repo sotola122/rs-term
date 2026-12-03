@@ -51,6 +51,9 @@ fn run(cli: cli::Cli) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let _ = terminal.hide_cursor();
     let mut app = App::new(cli);
+    if app.title_enabled() {
+        let _ = term::push_host_title();
+    }
     let result = event_loop(&mut terminal, &mut app);
     // Close the port before `terminal` and `_guard` are dropped, on every
     // way out, so a failed draw cannot leave the port held.
@@ -75,20 +78,31 @@ fn event_loop(
     app.on_resize(size.width, size.height);
     let mut gate = RedrawGate::default();
     let mut dirty = true;
+    // The host cursor style last sent; it changes rarely, so it is sent only
+    // then. `draw` returns it when the cursor is placed by the host.
+    let mut cursor_style = None;
     while !app.should_quit() {
         dirty |= app.drain_serial();
+        dirty |= app.sync_device();
         if gate.should_draw(dirty, app.status_view(), Instant::now()) {
-            terminal.draw(|frame| view::draw(frame, app))?;
+            let mut wanted = None;
+            terminal.draw(|frame| wanted = view::draw(frame, app))?;
+            term::apply_cursor_style(terminal.backend_mut(), wanted, &mut cursor_style)?;
             dirty = false;
         }
         if signal::wait_event(Duration::from_millis(10))? {
             match event::read()? {
                 Event::Key(key) => app.on_key(key),
-                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => continue,
+                Event::Mouse(mouse)
+                    if mouse.kind == MouseEventKind::Moved && !app.wants_mouse_moves() =>
+                {
+                    continue
+                }
                 Event::Mouse(mouse) => app.on_mouse(mouse),
+                Event::FocusGained => app.on_focus(true),
+                Event::FocusLost => app.on_focus(false),
                 Event::Resize(width, height) => app.on_resize(width, height),
                 Event::Paste(text) => app.on_paste(text),
-                _ => continue,
             }
             dirty = true;
         }

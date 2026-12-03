@@ -373,6 +373,12 @@ impl Screen {
         self.newlines.set_mode(newline.receive);
     }
 
+    /// Replace the theme palette that color queries (OSC 4, 10, 11, 12)
+    /// answer with. Colors the remote set itself still win.
+    pub(crate) fn set_palette(&mut self, palette: TerminalPalette) {
+        self.palette = palette;
+    }
+
     fn feed_utf8(&mut self, decoded: &[u8]) -> ApplyOutcome {
         let converted = self.newlines.push(decoded);
         self.feed_converted(&converted)

@@ -39,6 +39,13 @@ pub fn suggested_log_path(directory: &Path, template: &str, port: &str) -> PathB
     directory.join(expand_log_name(template, port, Local::now()))
 }
 
+/// Like `suggested_log_path`, with the extension changed to `.bin`.
+pub fn suggested_binary_log_path(directory: &Path, template: &str, port: &str) -> PathBuf {
+    let mut path = suggested_log_path(directory, template, port);
+    path.set_extension("bin");
+    path
+}
+
 /// What `{port}` becomes when no port is selected (an empty path), so the
 /// default name is never `_20261112_093000.log`.
 pub const NO_PORT_TOKEN: &str = "rs-term";

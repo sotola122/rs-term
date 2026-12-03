@@ -4,7 +4,8 @@ use super::format::{baud_changed_text, pasted_text};
 use super::settings::{combine_startup, keep_startup};
 use super::*;
 use rs_term_core::{
-    theme_names, BackspaceKey, Link, ReceiveNewline, SessionEncoding, Severity, TransmitNewline,
+    theme_names, BackspaceKey, Link, LogSession, LogTarget, ReceiveNewline, SessionEncoding,
+    Severity, TransmitNewline,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -21,7 +22,9 @@ fn press_with(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
 fn drawn_colors(app: &App) -> (ratatui::style::Color, ratatui::style::Color) {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     terminal
-        .draw(|frame| crate::view::draw(frame, app))
+        .draw(|frame| {
+            crate::view::draw(frame, app);
+        })
         .unwrap();
     let buffer = terminal.backend().buffer();
     (buffer[(0, 0)].bg, buffer[(0, 23)].bg)
@@ -40,7 +43,8 @@ fn shift_insert_is_the_paste_key_and_ctrl_v_is_not() {
         crate::keys::classify(
             &key(KeyCode::Char('v'), KeyModifiers::CONTROL),
             Prefix::default(),
-            Focus::Terminal
+            Focus::Terminal,
+            false
         ),
         Action::Input(Input::Key(KeyInput::Ctrl('v')))
     );
@@ -271,7 +275,13 @@ fn a_termination_signal_makes_the_quit_check_true() {
 
 fn picker_app(ports: usize) -> App {
     let mut app = App::with_settings(Cli::default(), Settings::default(), None);
-    app.ports = (0..ports).map(|i| format!("/dev/ttyS{i}")).collect();
+    app.ports = (0..ports)
+        .map(|i| rs_term_core::PortInfo {
+            path: format!("/dev/ttyS{i}"),
+            kind: rs_term_core::PortKind::Unknown,
+            usb: None,
+        })
+        .collect();
     app.port_note = None;
     app.picker_index = 0;
     app.input.clear();
@@ -409,14 +419,7 @@ fn prefix_capital_n_cycles_the_transmit_newline_only() {
 
 #[test]
 fn commands_of_later_features_report_that_they_are_not_available_yet() {
-    for (key, what) in [
-        ('h', "release port"),
-        ('B', "binary log"),
-        ('x', "file transfer"),
-        ('m', "macro"),
-        ('W', "save settings"),
-        ('/', "search"),
-    ] {
+    for (key, what) in [('x', "file transfer"), ('m', "macro"), ('/', "search")] {
         let mut app = idle_app();
         prefix_then(&mut app, key);
         let (severity, text) = note(&app);
@@ -427,21 +430,6 @@ fn commands_of_later_features_report_that_they_are_not_available_yet() {
         );
         assert!(app.modal.is_none() && !app.prefix_armed, "{key}");
     }
-}
-
-#[test]
-fn the_save_command_knows_the_settings_file() {
-    let path = PathBuf::from("/tmp/rs-term-test/settings.toml");
-    let mut app = App::build(
-        Cli::default(),
-        Settings::default(),
-        None,
-        Some(path.clone()),
-    );
-    press(&mut app, KeyCode::Esc);
-    assert_eq!(app.settings_path, Some(path.clone()));
-    prefix_then(&mut app, 'W');
-    assert!(note(&app).1.contains(&path.display().to_string()));
 }
 
 #[test]
@@ -464,15 +452,6 @@ fn startup_options_for_later_features_reach_their_methods() {
     settings.control.name = "from-file".into();
     let app = App::with_settings(Cli::default(), settings, None);
     assert!(note(&app).1.contains("control endpoint from-file"));
-
-    let cli = Cli {
-        log_binary: Some(PathBuf::from("run.bin")),
-        ..Cli::default()
-    };
-    let app = App::with_settings(cli, Settings::default(), None);
-    let (severity, text) = note(&app);
-    assert_eq!(severity, Severity::Warn);
-    assert!(text.contains("binary log run.bin"), "{text}");
 }
 
 #[test]
@@ -610,4 +589,219 @@ fn changes_made_while_running_update_the_effective_settings() {
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.settings.terminal.palette, "light");
+}
+
+#[test]
+fn prefix_capital_b_asks_for_a_bin_path_and_starts_a_binary_log() {
+    let dir = temp_dir("app-binlog");
+    let mut app = idle_app();
+    app.settings.log.directory = dir.display().to_string();
+    app.settings.log.append = true;
+    prefix_then(&mut app, 'B');
+    assert_eq!(app.modal, Some(Modal::BinaryLogPath));
+    let suggested = PathBuf::from(&app.input);
+    assert_eq!(suggested.parent(), Some(dir.as_path()));
+    assert_eq!(suggested.extension().unwrap(), "bin");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_none());
+    assert_eq!(note(&app).0, Severity::Info);
+    match app.session.log_state() {
+        LogSession::Running(LogTarget::Binary {
+            path,
+            append,
+            rotate,
+        }) => {
+            assert_eq!(path, &suggested);
+            assert!(*append);
+            assert_eq!(rotate.max_bytes, app.settings.log.rotate_bytes);
+            assert_eq!(rotate.keep, app.settings.log.rotate_keep);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(super::format::log_word(app.session.log_state()), "LOG bin");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_one_log_runs_and_prefix_capital_l_stops_a_binary_log() {
+    let dir = temp_dir("app-onelog");
+    let mut app = idle_app();
+    let first = app.start_binary_log(dir.join("one.bin"));
+    assert_eq!(first.severity, Severity::Info);
+    prefix_then(&mut app, 'B');
+    assert!(app.modal.is_none());
+    assert_eq!(note(&app).0, Severity::Error);
+    prefix_then(&mut app, 'l');
+    assert!(app.modal.is_none());
+    assert_eq!(note(&app).0, Severity::Error);
+    let second = app.start_log(dir.join("two.log"));
+    assert_eq!(second.severity, Severity::Error);
+    prefix_then(&mut app, 'L');
+    assert_eq!(*app.session.log_state(), LogSession::Stopped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_log_binary_option_starts_a_binary_log_at_startup() {
+    let dir = temp_dir("app-startbin");
+    let path = dir.join("run.bin");
+    let cli = Cli {
+        log_binary: Some(path.clone()),
+        ..Cli::default()
+    };
+    let app = App::with_settings(cli, Settings::default(), None);
+    assert!(matches!(
+        app.session.log_state(),
+        LogSession::Running(LogTarget::Binary { path: started, .. }) if *started == path
+    ));
+    assert!(note(&app).1.contains("Log started"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An app whose port is opening: the open thread has started but nobody
+/// has collected its result, so the link stays `Opening`.
+fn opening_app() -> App {
+    let cli = Cli {
+        port: Some("/dev/rs-term-test-none".into()),
+        ..Cli::default()
+    };
+    let app = App::with_settings(cli, Settings::default(), None);
+    assert!(matches!(app.session.link(), Link::Opening { .. }));
+    app
+}
+
+#[test]
+fn prefix_h_releases_the_port_and_waits_for_it() {
+    let mut app = opening_app();
+    prefix_then(&mut app, 'h');
+    assert!(matches!(
+        app.session.link(),
+        Link::Waiting {
+            reason: rs_term_core::WaitReason::Released,
+            ..
+        }
+    ));
+    assert_eq!(
+        note(&app),
+        (
+            Severity::Info,
+            "Released /dev/rs-term-test-none; reopening when it is free".into()
+        )
+    );
+    assert!(!app.prefix_armed && app.modal.is_none());
+}
+
+#[test]
+fn releasing_without_a_port_is_an_error() {
+    let mut app = idle_app();
+    prefix_then(&mut app, 'h');
+    assert_eq!(note(&app).0, Severity::Error);
+    assert!(matches!(app.session.link(), Link::Disconnected));
+}
+
+#[test]
+fn a_waiting_port_shows_the_tilde_and_what_it_waits_for() {
+    let mut app = opening_app();
+    prefix_then(&mut app, 'h');
+    app.session.clear_note();
+    let view = app.status_view();
+    assert_eq!(view.link, crate::status::LinkState::Waiting);
+    assert_eq!(view.message, Some((Severity::Info, "Released".into())));
+    let line = crate::status::status_line(&view, 80);
+    assert_eq!(line.spans[0].content, "~");
+
+    let lost = Link::Waiting {
+        params: rs_term_core::SerialParams {
+            path: "COM3".into(),
+            ..rs_term_core::SerialParams::default()
+        },
+        reason: rs_term_core::WaitReason::Lost(rs_term_core::PortError::Io {
+            message: "gone".into(),
+        }),
+    };
+    assert_eq!(
+        super::format::waiting_text(&lost).as_deref(),
+        Some("Waiting for COM3")
+    );
+    assert_eq!(super::format::waiting_text(&Link::Disconnected), None);
+}
+
+#[test]
+fn prefix_d_stops_waiting_and_prefix_c_reconnects_at_once() {
+    let mut app = opening_app();
+    prefix_then(&mut app, 'h');
+    prefix_then(&mut app, 'd');
+    assert!(matches!(app.session.link(), Link::Disconnected));
+    assert_eq!(
+        note(&app),
+        (
+            Severity::Info,
+            "Stopped waiting for /dev/rs-term-test-none".into()
+        )
+    );
+    prefix_then(&mut app, 'h');
+    assert_eq!(note(&app).0, Severity::Error, "nothing left to release");
+
+    let mut app = opening_app();
+    prefix_then(&mut app, 'h');
+    prefix_then(&mut app, 'c');
+    assert!(matches!(app.session.link(), Link::Opening { .. }));
+}
+
+#[test]
+fn a_send_is_paced_only_when_a_delay_is_set() {
+    use super::format::send_pace;
+    let mut send = Settings::default().send;
+    send.char_delay_ms = 0;
+    send.line_delay_ms = 0;
+    assert_eq!(send_pace(&send), None);
+    send.char_delay_ms = 5;
+    assert_eq!(
+        send_pace(&send),
+        Some((Duration::from_millis(5), Duration::ZERO))
+    );
+    send.char_delay_ms = 0;
+    send.line_delay_ms = 200;
+    assert_eq!(
+        send_pace(&send),
+        Some((Duration::ZERO, Duration::from_millis(200)))
+    );
+}
+
+#[test]
+fn the_send_message_names_the_file_and_counts_bytes() {
+    use super::format::sending_text;
+    assert_eq!(
+        sending_text("/tmp/a/boot.bin", 12),
+        "Sending boot.bin (12 bytes)"
+    );
+    assert_eq!(sending_text("boot.bin", 1), "Sending boot.bin (1 byte)");
+}
+
+#[test]
+fn sending_a_file_without_an_open_port_is_an_error_paced_or_not() {
+    let dir = temp_dir("send-no-port");
+    let path = dir.join("a.txt");
+    std::fs::write(&path, b"abc\r\n").unwrap();
+    for delay in [0, 5] {
+        let mut settings = Settings::default();
+        settings.send.char_delay_ms = delay;
+        let mut app = App::with_settings(Cli::default(), settings, None);
+        press(&mut app, KeyCode::Esc);
+        app.send_file(&path.display().to_string());
+        assert_eq!(note(&app).0, Severity::Error, "delay {delay}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_ctrl_key_after_the_prefix_is_sent_and_disarms_the_prefix() {
+    let mut app = App::with_settings(Cli::default(), Settings::default(), None);
+    press(&mut app, KeyCode::Esc);
+    press_with(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert!(app.prefix_armed);
+    press_with(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!app.prefix_armed, "the key was used up");
+    // It reached the session, which has no port: that is an error note.
+    assert_eq!(note(&app).0, Severity::Error);
 }

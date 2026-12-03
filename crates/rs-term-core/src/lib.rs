@@ -14,9 +14,10 @@ mod theme;
 pub use codec::{Newline, ReceiveNewline, SessionEncoding, TransmitNewline};
 pub use config::{
     load_settings_file, load_settings_str, log_dir_from_env, parse_receive_newline,
-    parse_transmit_newline, resolve_log_dir, settings_path, settings_path_from_env,
-    windows_log_dir, windows_settings_path, BackspaceKey, ControlSettings, DirEnv, LogSettings,
-    OsKind, SendSettings, SerialSettings, Settings, TerminalSettings, TransferSettings,
+    parse_transmit_newline, resolve_log_dir, save_settings_values, settings_path,
+    settings_path_from_env, windows_log_dir, windows_settings_path, BackspaceKey, ControlSettings,
+    DirEnv, LogSettings, OsKind, SavedValues, SendSettings, SerialSettings, Settings,
+    TerminalSettings, TransferSettings,
 };
 pub use theme::{
     canonical_theme_name, contrast_ratio, default_palette, palette_by_name, theme_list,
@@ -25,8 +26,8 @@ pub use theme::{
 
 pub use error::{LogError, OpenError, PortError, SessionError};
 pub use log::{
-    expand_log_name, port_token, suggested_log_path, validate_log_name, LogCommand, LogEncoding,
-    LogSession, LogTarget, Rotate, Timestamp,
+    expand_log_name, port_token, suggested_binary_log_path, suggested_log_path, validate_log_name,
+    LogCommand, LogSession, LogTarget, Rotate, Timestamp,
 };
 pub use screen::{
     ambiguous_wide_auto, AmbiguousWidth, AnsiName, CellColor, CellFlags, ConsoleEnv, CursorKind,

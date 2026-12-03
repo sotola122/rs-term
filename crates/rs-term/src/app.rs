@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rs_term_core::{
-    default_palette, palette_by_name, EventRx, Input, IoEvent, KeyInput, Message, OpenedPort,
-    ReconnectPolicy, ScreenConfig, Session, SessionConfig, Settings, TerminalPalette,
+    default_palette, palette_by_name, EventRx, Input, KeyInput, Message, OpenedPort,
+    ReconnectPolicy, ScreenConfig, Session, SessionConfig, SessionError, Settings, TerminalPalette,
     MAX_PENDING,
 };
 
@@ -19,12 +19,14 @@ use crate::status::StatusView;
 
 mod connect;
 mod control;
+mod device;
 mod format;
 mod log;
 mod macros;
 mod modal;
 mod mouse;
 mod persist;
+mod ports;
 mod search;
 mod settings;
 #[cfg(test)]
@@ -32,7 +34,7 @@ mod tests;
 mod toggles;
 mod transfer;
 
-use format::{frame_text, link_state, log_word, pasted_text, too_large};
+use format::{frame_text, link_state, log_word, pasted_text, send_pace, sending_text, too_large};
 pub use modal::{Modal, ModalBody};
 use settings::{apply_cli, combine_startup, load_settings, params_from};
 
@@ -49,6 +51,9 @@ pub struct App {
     settings: Settings,
     /// The settings file in use (`--config`, else the default path).
     settings_path: Option<PathBuf>,
+    /// The settings file did not load at startup (the defaults stand in), so
+    /// saving must not overwrite it.
+    settings_load_failed: bool,
     palette: TerminalPalette,
     prefix: Prefix,
     prefix_armed: bool,
@@ -57,7 +62,7 @@ pub struct App {
     modal: Option<Modal>,
     input: String,
     modal_error: Option<String>,
-    ports: Vec<String>,
+    ports: Vec<rs_term_core::PortInfo>,
     port_note: Option<String>,
     picker_index: usize,
     /// The theme to restore when the theme picker is cancelled.
@@ -68,6 +73,9 @@ pub struct App {
     /// Startup reasons (broken settings, warnings, a `--log` failure) that a
     /// successful connect must not wipe from the status line.
     startup: Option<Message>,
+    /// The host terminal as the device drives it: pane title, bell,
+    /// clipboard.
+    device: device::Device,
 }
 
 impl App {
@@ -111,6 +119,7 @@ impl App {
         let params = params_from(&settings, cli.port.clone().unwrap_or_default());
         let _ = session.set_serial_params(params.clone());
         let mut startup = Vec::new();
+        let settings_load_failed = load_note.is_some();
         if let Some(note) = load_note {
             startup.push(Message::error(note));
         }
@@ -120,6 +129,7 @@ impl App {
             opening: None,
             settings,
             settings_path,
+            settings_load_failed,
             palette,
             prefix: cli.prefix,
             prefix_armed: false,
@@ -136,6 +146,7 @@ impl App {
             size: (80, 24),
             last_tick: Instant::now(),
             startup: None,
+            device: device::Device::new(),
         };
         if let Some(path) = cli.log {
             startup.push(app.start_log(path));
@@ -207,10 +218,7 @@ impl App {
             log: log_word(self.session.log_state()),
             rx: self.session.rx_bytes(),
             tx: self.session.tx_bytes(),
-            message: self
-                .session
-                .note()
-                .map(|note| (note.severity, note.text.clone())),
+            message: self.status_message(),
         }
     }
 
@@ -227,24 +235,11 @@ impl App {
             self.session.tick();
             self.last_tick = Instant::now();
         }
-        let mut taken = 0usize;
-        let mut any = false;
-        while taken < DRAIN_BUDGET {
-            let event = {
-                let Some(events) = self.events.as_mut() else {
-                    break;
-                };
-                events.try_recv()
-            };
-            let Some(event) = event else {
-                break;
-            };
-            if let IoEvent::Data(bytes) = &event {
-                taken += bytes.len();
-            }
-            any = true;
-            self.session.apply_event(event);
-        }
+        let any = match self.events.as_mut() {
+            Some(events) => self.session.poll_events(events, DRAIN_BUDGET),
+            None => false,
+        };
+        self.poll_reopen();
         any
     }
 
@@ -265,7 +260,7 @@ impl App {
             return;
         }
         self.prefix_armed = false;
-        let note = match self.session.paste(&text) {
+        let note = match self.send_text(&text) {
             Ok(bytes) => Message::info(pasted_text(bytes)),
             Err(error) => Message::error(error.to_string()),
         };
@@ -277,7 +272,7 @@ impl App {
             return;
         }
         if self.help {
-            match keys::classify(&key, self.prefix, Focus::Help) {
+            match keys::classify(&key, self.prefix, Focus::Help, false) {
                 Action::Run(Command::Quit) => self.quit = true,
                 Action::Run(Command::Cancel) => self.help = false,
                 Action::Scroll { up, page } => self.scroll_help(up, page),
@@ -298,7 +293,8 @@ impl App {
         } else {
             Focus::Terminal
         };
-        match keys::classify(&key, self.prefix, focus) {
+        let alt_screen = self.session.modes().alt_screen;
+        match keys::classify(&key, self.prefix, focus, alt_screen) {
             Action::ArmPrefix => self.prefix_armed = true,
             Action::LiteralPrefix => {
                 self.prefix_armed = false;
@@ -308,7 +304,10 @@ impl App {
                 self.prefix_armed = false;
                 self.run(command);
             }
-            Action::Input(input) => self.send_input(input),
+            Action::Input(input) => {
+                self.prefix_armed = false;
+                self.send_input(input);
+            }
             Action::Scroll { up, page } => {
                 if page {
                     self.session.scroll_page(up);
@@ -328,10 +327,7 @@ impl App {
     fn run(&mut self, command: Command) {
         match command {
             Command::Connect => self.connect_command(),
-            Command::Disconnect => {
-                self.disconnect();
-                self.session.set_message(Message::info("Disconnected"));
-            }
+            Command::Disconnect => self.disconnect_command(),
             Command::Reconnect => self.reconnect(),
             Command::Release => self.release_port_command(),
             Command::Break => self.send_input(Input::Break { hold: BREAK_HOLD }),
@@ -376,16 +372,46 @@ impl App {
         }
     }
 
+    /// Sends a file. With a `[send]` delay set it goes out paced (a
+    /// disconnect or a release ends it); without, it is queued in one piece.
     fn send_file(&mut self, path: &str) {
-        match read_send_file(Path::new(path)) {
-            Ok(bytes) => self.send_input(Input::Bytes(bytes)),
-            Err(message) => self.session.set_message(Message::error(message)),
-        }
+        let bytes = match read_send_file(Path::new(path)) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                self.session.set_message(Message::error(message));
+                return;
+            }
+        };
+        let count = bytes.len();
+        let sent = match send_pace(&self.settings.send) {
+            Some((char_delay, line_delay)) => self
+                .session
+                .send_paced(bytes, char_delay, line_delay)
+                .map(|_| ()),
+            None => self.session.apply_input(Input::Bytes(bytes)),
+        };
+        let note = match sent {
+            Ok(()) => Message::info(sending_text(path, count)),
+            Err(error) => Message::error(error.to_string()),
+        };
+        self.session.set_message(note);
     }
 
     fn send_input(&mut self, input: Input) {
         if let Err(error) = self.session.apply_input(input) {
             self.session.set_message(Message::error(error.to_string()));
+        }
+    }
+
+    /// Sends text as a paste does (encoding, transmit newline, bracketed-paste
+    /// markers, local echo). With a `[send]` delay set it goes out paced;
+    /// returns the bytes queued.
+    pub(super) fn send_text(&mut self, text: &str) -> Result<usize, SessionError> {
+        match send_pace(&self.settings.send) {
+            Some((char_delay, line_delay)) => {
+                self.session.paste_paced(text, char_delay, line_delay)
+            }
+            None => self.session.paste(text),
         }
     }
 }

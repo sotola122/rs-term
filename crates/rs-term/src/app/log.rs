@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use rs_term_core::{
-    log_dir_from_env, suggested_log_path, LogCommand, LogEncoding, LogSession, LogTarget, Message,
-    Rotate, Timestamp,
+    log_dir_from_env, suggested_binary_log_path, suggested_log_path, LogCommand, LogSession,
+    LogTarget, Message, Rotate, Timestamp,
 };
 
 use super::{App, Modal};
@@ -12,9 +12,7 @@ use super::{App, Modal};
 impl App {
     /// Prefix `l`: asks for the path of a text log, suggesting a name.
     pub(super) fn ask_log(&mut self) {
-        if matches!(self.session.log_state(), LogSession::Running(_)) {
-            self.session
-                .set_message(Message::error("Already logging; stop logging first"));
+        if self.log_running() {
             return;
         }
         let dir = log_dir_from_env(&self.settings.log.directory);
@@ -36,35 +34,69 @@ impl App {
 
     /// Starts the text log and reports the outcome; the caller shows it.
     pub(super) fn start_log(&mut self, path: PathBuf) -> Message {
-        let path_text = path.display().to_string();
         let log = &self.settings.log;
-        let result = self.session.log(LogCommand::Start(LogTarget::Text {
+        let target = LogTarget::Text {
             path,
             append: log.append,
-            rotate: Rotate {
-                max_bytes: log.rotate_bytes,
-                keep: log.rotate_keep,
-            },
-            encoding: LogEncoding::Utf8,
+            rotate: self.log_rotate(),
             plain: true,
-            bom: false,
             timestamp: log.timestamp.then_some(Timestamp::LocalFixed),
-        }));
-        match result {
-            Ok(()) => Message::info(format!("Log started: {path_text}")),
-            Err(error) => Message::error(error.to_string()),
-        }
+        };
+        self.start_target(target)
     }
 
-    /// Prefix `B`: asks for the path of a binary log.
+    /// Prefix `B`: asks for the path of a binary log, suggesting a name with
+    /// the extension `.bin`.
     pub(super) fn start_binary_log_command(&mut self) {
-        self.session
-            .set_message(Message::warn("Not available yet: binary log"));
+        if self.log_running() {
+            return;
+        }
+        let dir = log_dir_from_env(&self.settings.log.directory);
+        let path = suggested_binary_log_path(
+            &dir,
+            &self.settings.log.name_template,
+            &self.session.params().path,
+        );
+        self.open_text(Modal::BinaryLogPath, path.display().to_string());
     }
 
     /// Starts the binary log (`--log-binary`) and reports the outcome; the
     /// caller shows it.
     pub(super) fn start_binary_log(&mut self, path: PathBuf) -> Message {
-        Message::warn(format!("Not available yet: binary log {}", path.display()))
+        let target = LogTarget::Binary {
+            path,
+            append: self.settings.log.append,
+            rotate: self.log_rotate(),
+        };
+        self.start_target(target)
+    }
+
+    /// Reports an error and returns true while a log is already running.
+    fn log_running(&mut self) -> bool {
+        let running = matches!(self.session.log_state(), LogSession::Running(_));
+        if running {
+            self.session
+                .set_message(Message::error("Already logging; stop logging first"));
+        }
+        running
+    }
+
+    fn log_rotate(&self) -> Rotate {
+        Rotate {
+            max_bytes: self.settings.log.rotate_bytes,
+            keep: self.settings.log.rotate_keep,
+        }
+    }
+
+    fn start_target(&mut self, target: LogTarget) -> Message {
+        let path_text = match &target {
+            LogTarget::Binary { path, .. } | LogTarget::Text { path, .. } => {
+                path.display().to_string()
+            }
+        };
+        match self.session.log(LogCommand::Start(target)) {
+            Ok(()) => Message::info(format!("Log started: {path_text}")),
+            Err(error) => Message::error(error.to_string()),
+        }
     }
 }

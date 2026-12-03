@@ -276,8 +276,9 @@ impl Session {
     }
 
     /// An open failed. A retry of a waiting session goes back to waiting
-    /// with the new error as its reason and starts the settle time again; a
-    /// first open ends `Disconnected`.
+    /// with the new error as its reason and starts the settle time again. A
+    /// first open does the same when auto-reconnect is on (the port may be
+    /// busy or not plugged in yet), else it ends `Disconnected`.
     fn open_failed(&mut self, path: &str, error: PortError) -> OpenError {
         match self.recovery.wait.as_mut() {
             Some(wait) => {
@@ -288,6 +289,16 @@ impl Session {
                     params: self.params.clone(),
                     reason: WaitReason::Lost(error.clone()),
                 };
+            }
+            None if self.recovery.policy.enabled => {
+                let params = self.params.clone();
+                let first = Instant::now() + self.recovery.policy.interval;
+                self.start_waiting(
+                    params,
+                    WaitReason::Lost(error.clone()),
+                    Duration::ZERO,
+                    first,
+                );
             }
             None => self.link = Link::Disconnected,
         }
@@ -714,6 +725,11 @@ impl Session {
         self.newline = newline;
     }
 
+    /// Switch the theme: color queries answer with `palette` from now on.
+    pub fn set_palette(&mut self, palette: TerminalPalette) {
+        self.screen.set_palette(palette);
+    }
+
     pub fn set_local_echo(&mut self, on: bool) {
         self.local_echo = on;
     }
@@ -790,6 +806,31 @@ impl Session {
     }
 
     fn send_text(&mut self, text: &str) -> Result<usize, SessionError> {
+        let (chunks, echo) = self.encode_text(text)?;
+        let queued = self.queue_chunks(chunks)?;
+        self.echo_sent(echo);
+        Ok(queued)
+    }
+
+    /// `paste` at the pace of `send_paced`: the same bytes, the same local
+    /// echo, but `char_delay` after every byte and `line_delay` after every
+    /// line end. Both delays zero is `paste`. Returns the bytes queued.
+    pub fn paste_paced(
+        &mut self,
+        text: &str,
+        char_delay: Duration,
+        line_delay: Duration,
+    ) -> Result<usize, SessionError> {
+        let (chunks, echo) = self.encode_text(text)?;
+        let queued = self.send_paced(chunks.concat(), char_delay, line_delay)?;
+        self.echo_sent(echo);
+        Ok(queued)
+    }
+
+    /// The bytes `text` becomes on the wire (session encoding, transmit
+    /// newline, bracketed-paste markers when the screen asked for them) and
+    /// what local echo shows for it.
+    fn encode_text(&self, text: &str) -> Result<(Vec<Vec<u8>>, Vec<Echo>), SessionError> {
         let mut chunks: Vec<Vec<u8>> = Vec::new();
         let mut echo: Vec<Echo> = Vec::new();
         if self.screen.bracketed_paste() {
@@ -815,16 +856,19 @@ impl Session {
         if self.screen.bracketed_paste() {
             chunks.push(b"\x1b[201~".to_vec());
         }
-        let queued = self.queue_chunks(chunks)?;
-        if self.local_echo {
-            for item in echo {
-                match item {
-                    Echo::Text(text) => self.screen.echo_text(&text),
-                    Echo::Newline => self.screen.echo_newline(),
-                }
+        Ok((chunks, echo))
+    }
+
+    fn echo_sent(&mut self, echo: Vec<Echo>) {
+        if !self.local_echo {
+            return;
+        }
+        for item in echo {
+            match item {
+                Echo::Text(text) => self.screen.echo_text(&text),
+                Echo::Newline => self.screen.echo_newline(),
             }
         }
-        Ok(queued)
     }
 
     fn queue_encoded(&mut self, text: &str, bytes: &[u8]) -> Result<(), SessionError> {

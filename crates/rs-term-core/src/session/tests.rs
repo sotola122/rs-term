@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::codec::{ReceiveNewline, TransmitNewline};
-use crate::log::{LogEncoding, LogTarget, Rotate};
+use crate::log::{LogTarget, Rotate};
 use crate::serial::{DataBits, Parity, StopBits};
 use std::collections::VecDeque;
 use std::io;
@@ -769,9 +769,7 @@ fn text_log_follows_handler_order_and_pause_discards() {
                 max_bytes: 64 * 1024,
                 keep: 2,
             },
-            encoding: LogEncoding::Utf8,
             plain: true,
-            bom: false,
             timestamp: None,
         }))
         .unwrap();
@@ -802,9 +800,7 @@ fn text_log_maps_line_drawing_like_the_screen() {
                 max_bytes: 64 * 1024,
                 keep: 2,
             },
-            encoding: LogEncoding::Utf8,
             plain: false,
-            bom: false,
             timestamp: None,
         }))
         .unwrap();
@@ -1357,6 +1353,75 @@ fn without_auto_reconnect_a_lost_port_stays_lost() {
 }
 
 #[test]
+fn a_failed_first_open_waits_with_auto_reconnect_and_is_reopened() {
+    let mut session = reconnecting(2 * SEC);
+    let result = session.connect_with(com3(), |_| {
+        Err(PortError::Io {
+            message: "busy".into(),
+        })
+    });
+    assert!(matches!(result, Err(OpenError::Port(_))));
+    match session.link() {
+        Link::Waiting {
+            params,
+            reason: WaitReason::Lost(PortError::Io { message }),
+        } => {
+            assert_eq!(params.path, "COM3");
+            assert_eq!(message, "busy");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(session
+        .note()
+        .is_some_and(|note| note.severity == Severity::Error && note.text.contains("busy")));
+
+    let base = Instant::now();
+    assert!(session
+        .due_reopen_with(base, failing_open("unused"))
+        .is_none());
+    let (second, open) = open_shared(empty_state());
+    let pending = session
+        .due_reopen_with(base + 3 * SEC, Box::new(open))
+        .expect("due after the interval");
+    session.finish_connect(pending.open()).unwrap();
+    assert!(matches!(session.link(), Link::Open { params } if params.path == "COM3"));
+    assert_eq!(lock(&second).opened_with.as_ref().unwrap().path, "COM3");
+}
+
+#[test]
+fn a_failed_first_open_wait_is_cancelled_by_a_disconnect() {
+    let mut session = reconnecting(SEC);
+    let _ = session.connect_with(com3(), |_| {
+        Err(PortError::Io {
+            message: "busy".into(),
+        })
+    });
+    assert!(matches!(session.link(), Link::Waiting { .. }));
+    session.disconnect();
+    assert!(matches!(session.link(), Link::Disconnected));
+    assert!(session
+        .due_reopen_with(Instant::now() + 3600 * SEC, failing_open("unused"))
+        .is_none());
+}
+
+#[test]
+fn a_failed_first_open_stays_disconnected_without_auto_reconnect() {
+    let mut session = session();
+    session.recovery.probe = Box::new(|_| true);
+    let result = session.connect_with(com3(), |_| {
+        Err(PortError::Io {
+            message: "busy".into(),
+        })
+    });
+    assert!(matches!(result, Err(OpenError::Port(_))));
+    assert!(matches!(session.link(), Link::Disconnected));
+    assert!(session.recovery.wait.is_none());
+    assert!(session
+        .due_reopen_with(Instant::now() + 3600 * SEC, failing_open("unused"))
+        .is_none());
+}
+
+#[test]
 fn switching_the_policy_moves_between_lost_and_waiting() {
     let (_first, open) = open_shared(lost_read());
     let mut session = session();
@@ -1720,6 +1785,87 @@ fn a_paced_send_without_delays_is_a_plain_write_and_needs_an_open_port() {
     assert!(matches!(
         session.send_paced(too_big, SEC, SEC),
         Err(SessionError::TooLarge { .. })
+    ));
+}
+
+fn paste_session(local_echo: bool) -> (Arc<Mutex<PortState>>, Session) {
+    let (state, open) = open_shared(empty_state());
+    let mut session = Session::new(SessionConfig {
+        encoding: SessionEncoding::ShiftJis,
+        newline: Newline {
+            receive: ReceiveNewline::Cr,
+            transmit: TransmitNewline::CrLf,
+        },
+        local_echo,
+        ..SessionConfig::default()
+    });
+    let _rx = session.connect_with(com3(), open).unwrap();
+    session.apply_rx(b"\x1b[?2004h");
+    (state, session)
+}
+
+#[test]
+fn a_paced_paste_sends_the_bytes_of_the_plain_paste_and_echoes_alike() {
+    let text = "ab\ncd\u{3042}";
+    let (plain_state, mut plain) = paste_session(true);
+    let queued = plain.paste(text).unwrap();
+    let expected = b"\x1b[200~ab\r\ncd\x82\xa0\x1b[201~".to_vec();
+    assert_eq!(queued, expected.len());
+    assert_eq!(wait_written(&plain_state, queued), expected);
+
+    let (paced_state, mut paced) = paste_session(true);
+    let delay = Duration::from_millis(1);
+    assert_eq!(paced.paste_paced(text, delay, delay), Ok(queued));
+    assert_eq!(wait_written(&paced_state, queued), expected);
+    assert_eq!(visible_rows(&paced), visible_rows(&plain));
+    assert_eq!(visible_rows(&paced)[1], "cd\u{3042}");
+
+    let (silent_state, mut silent) = paste_session(false);
+    silent.paste_paced(text, delay, delay).unwrap();
+    assert_eq!(wait_written(&silent_state, queued), expected);
+    assert!(visible_rows(&silent).iter().all(String::is_empty));
+}
+
+#[test]
+fn a_paste_is_paced_only_with_a_non_zero_delay() {
+    let sizes = |state: &Arc<Mutex<PortState>>| -> Vec<usize> {
+        lock(state).writes.iter().map(|(_, count)| *count).collect()
+    };
+    let (state, mut session) = paste_session(false);
+    session
+        .paste_paced("abc", Duration::ZERO, Duration::ZERO)
+        .unwrap();
+    let total = b"\x1b[200~abc\x1b[201~".len();
+    wait_written(&state, total);
+    assert_eq!(sizes(&state), [total], "one write without a delay");
+
+    let (state, mut session) = paste_session(false);
+    session
+        .paste_paced("abc", Duration::from_millis(1), Duration::ZERO)
+        .unwrap();
+    wait_written(&state, total);
+    assert_eq!(
+        sizes(&state),
+        vec![1; total],
+        "a write per byte with a delay"
+    );
+}
+
+#[test]
+fn a_failed_paced_paste_does_not_echo() {
+    let mut closed = Session::new(SessionConfig {
+        local_echo: true,
+        ..SessionConfig::default()
+    });
+    assert_eq!(
+        closed.paste_paced("zzz", SEC, SEC),
+        Err(SessionError::NotOpen)
+    );
+    assert!(!visible(&closed).contains("zzz"));
+    let (_state, mut session) = paste_session(true);
+    assert!(matches!(
+        session.paste_paced("\u{1F600}", SEC, SEC),
+        Err(SessionError::Unmappable { .. })
     ));
 }
 
@@ -2331,5 +2477,18 @@ fn a_color_query_is_answered_on_the_wire() {
     assert_eq!(
         wait_written(&state, 24),
         b"\x1b]11;rgb:1212/3434/5656\x07".to_vec()
+    );
+}
+
+#[test]
+fn a_theme_switch_changes_the_answer_to_a_color_query() {
+    let (state, open) = open_shared(empty_state());
+    let mut session = Session::new(key_config());
+    let _rx = session.connect_with(SerialParams::default(), open).unwrap();
+    session.set_palette(crate::theme::palette_by_name("light").unwrap());
+    session.apply_rx(b"\x1b]11;?\x07");
+    assert_eq!(
+        wait_written(&state, 24),
+        b"\x1b]11;rgb:ffff/ffff/ffff\x07".to_vec()
     );
 }

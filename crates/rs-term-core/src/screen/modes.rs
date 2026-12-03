@@ -46,6 +46,9 @@ pub struct TermModes {
     pub focus_reporting: bool,
     /// DECSET 2004: wrap pasted text in markers.
     pub bracketed_paste: bool,
+    /// The alternate screen is active (DECSET 1049 and the like): a
+    /// full-screen application, which has no scrollback of its own here.
+    pub alt_screen: bool,
 }
 
 impl TermModes {
@@ -73,6 +76,7 @@ impl TermModes {
             mouse_encoding,
             focus_reporting: mode.contains(TermMode::FOCUS_IN_OUT),
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
         }
     }
 }

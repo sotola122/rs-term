@@ -3,10 +3,11 @@
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rs_term_core::{list_ports, palette_by_name, theme_names, Input, Message};
+use rs_term_core::{list_ports, palette_by_name, theme_names, Message, PortInfo, TerminalPalette};
 
 use crate::cli;
 
+use super::ports::{chosen_path, port_label, port_matches};
 use super::App;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub enum Modal {
     SendString,
     SendFile,
     LogPath,
+    BinaryLogPath,
     Baud,
     Encoding,
     Theme,
@@ -59,15 +61,23 @@ impl App {
         let next = (self.picker_index as isize + delta).clamp(0, count as isize - 1) as usize;
         self.picker_index = next;
         if let Some(palette) = theme_names().nth(next).and_then(palette_by_name) {
-            self.palette = palette;
+            self.apply_palette(palette);
         }
     }
 
     /// Put back the theme that was active when the picker opened.
     fn restore_theme(&mut self) {
         if let Some(palette) = self.theme_before.take().and_then(palette_by_name) {
-            self.palette = palette;
+            self.apply_palette(palette);
         }
+    }
+
+    /// Draw with `palette` from now on, and let the session answer the
+    /// device's color queries (OSC 10, 11) with it too. Keeping a previewed
+    /// theme needs nothing more: the preview already did this.
+    fn apply_palette(&mut self, palette: TerminalPalette) {
+        self.session.set_palette(palette.clone());
+        self.palette = palette;
     }
 
     pub fn modal_body(&self) -> Option<ModalBody> {
@@ -83,15 +93,15 @@ impl App {
                 if let Some(note) = &self.port_note {
                     lines.push((note.clone(), false));
                 }
-                let paths = self.filtered_ports();
-                if paths.is_empty() && self.input.is_empty() {
+                let ports = self.filtered_ports();
+                if ports.is_empty() && self.input.is_empty() {
                     lines.push(("No ports found. Type a path and press Enter".into(), false));
                 }
                 pinned = Some(lines.len());
-                for (index, path) in paths.iter().enumerate() {
+                for (index, port) in ports.iter().enumerate() {
                     lines.push((
-                        path.clone(),
-                        index == self.picker_index.min(paths.len().saturating_sub(1)),
+                        port_label(port),
+                        index == self.picker_index.min(ports.len().saturating_sub(1)),
                     ));
                 }
                 "Port"
@@ -113,6 +123,11 @@ impl App {
                 lines.push(("Path of the log file".into(), false));
                 lines.push((format!("> {}█", self.input), false));
                 "Start log"
+            }
+            Modal::BinaryLogPath => {
+                lines.push(("Path of the binary log file".into(), false));
+                lines.push((format!("> {}█", self.input), false));
+                "Start binary log"
             }
             Modal::Baud => {
                 lines.push(("Baud rate (1 to 4000000)".into(), false));
@@ -190,7 +205,7 @@ impl App {
     pub(super) fn open_picker(&mut self) {
         match list_ports() {
             Ok(ports) => {
-                self.ports = ports.into_iter().map(|port| port.path).collect();
+                self.ports = ports;
                 self.port_note = None;
             }
             Err(error) => {
@@ -219,7 +234,9 @@ impl App {
             Modal::Picker => self.confirm_picker(&input),
             Modal::SendString => {
                 self.close_modal();
-                self.send_input(Input::Text(format!("{input}\n")));
+                if let Err(error) = self.send_text(&format!("{input}\n")) {
+                    self.session.set_message(Message::error(error.to_string()));
+                }
             }
             Modal::SendFile => {
                 if input.is_empty() {
@@ -236,6 +253,15 @@ impl App {
                 }
                 self.close_modal();
                 let message = self.start_log(PathBuf::from(input));
+                self.session.set_message(message);
+            }
+            Modal::BinaryLogPath => {
+                if input.is_empty() {
+                    self.modal_error = Some("Path is empty".into());
+                    return;
+                }
+                self.close_modal();
+                let message = self.start_binary_log(PathBuf::from(input));
                 self.session.set_message(message);
             }
             Modal::Baud => match cli::parse_baud(&input) {
@@ -267,18 +293,10 @@ impl App {
     }
 
     fn confirm_picker(&mut self, input: &str) {
-        let path = if !input.is_empty() {
-            input.to_string()
-        } else {
-            let paths = self.filtered_ports();
-            let Some(path) = paths
-                .get(self.picker_index.min(paths.len().saturating_sub(1)))
-                .cloned()
-            else {
-                // Nothing listed and nothing typed: nothing to do (§6).
-                return;
-            };
-            path
+        let shown = self.filtered_ports();
+        let Some(path) = chosen_path(input, &shown, self.picker_index) else {
+            // Nothing listed and nothing typed: nothing to do (§6).
+            return;
         };
         self.close_modal();
         self.connect_path(path);
@@ -290,12 +308,10 @@ impl App {
         self.modal_error = None;
     }
 
-    fn filtered_ports(&self) -> Vec<String> {
-        let query = self.input.to_ascii_lowercase();
+    fn filtered_ports(&self) -> Vec<&PortInfo> {
         self.ports
             .iter()
-            .filter(|path| query.is_empty() || path.to_ascii_lowercase().contains(&query))
-            .cloned()
+            .filter(|port| port_matches(port, &self.input))
             .collect()
     }
 

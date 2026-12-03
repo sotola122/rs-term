@@ -2,10 +2,11 @@
 
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use rs_term_core::{Link, Message, OpenError, SerialParams};
+use rs_term_core::{Link, Message, OpenError, PendingOpen, SerialParams, Severity};
 
-use super::format::baud_changed_text;
+use super::format::{baud_changed_text, released_text, stopped_waiting_text, waiting_text};
 use super::settings::keep_startup;
 use super::App;
 
@@ -37,16 +38,44 @@ impl App {
         self.start_connect(params);
     }
 
-    /// Prefix `h`: hands the port to another program and reopens it once it
-    /// is free again.
+    /// Prefix `h`: hands the port to another program (a flashing tool in
+    /// another pane) and reopens it once it is free again.
     pub(super) fn release_port_command(&mut self) {
-        self.session
-            .set_message(Message::warn("Not available yet: release port"));
+        let settle = Duration::from_millis(self.settings.serial.release_settle_ms);
+        let message = match self.session.release(settle) {
+            Ok(()) => Message::info(released_text(&self.session.params().path)),
+            Err(error) => Message::error(error.to_string()),
+        };
+        self.session.set_message(message);
+    }
+
+    /// Prefix `d`: closes the port for good; a session that was waiting to
+    /// reopen stops waiting.
+    pub(super) fn disconnect_command(&mut self) {
+        let waiting = matches!(self.session.link(), Link::Waiting { .. });
+        let path = self.session.params().path.clone();
+        self.disconnect();
+        let text = if waiting {
+            stopped_waiting_text(&path)
+        } else {
+            "Disconnected".into()
+        };
+        self.session.set_message(Message::info(text));
     }
 
     pub(super) fn disconnect(&mut self) {
         self.session.disconnect();
         self.events = None;
+    }
+
+    /// The message the status line shows: the note, else what a waiting
+    /// port is waiting for.
+    pub(super) fn status_message(&self) -> Option<(Severity, String)> {
+        let note = self.session.note();
+        match note {
+            Some(note) => Some((note.severity, note.text.clone())),
+            None => waiting_text(self.session.link()).map(|text| (Severity::Info, text)),
+        }
     }
 
     pub(super) fn connect_path(&mut self, path: String) {
@@ -60,13 +89,15 @@ impl App {
     }
 
     pub(super) fn start_connect(&mut self, params: SerialParams) {
-        let pending = match self.session.begin_connect(params) {
-            Ok(pending) => pending,
-            Err(error) => {
-                self.session.set_message(Message::error(error.to_string()));
-                return;
-            }
-        };
+        match self.session.begin_connect(params) {
+            Ok(pending) => self.spawn_open(pending),
+            Err(error) => self.session.set_message(Message::error(error.to_string())),
+        }
+    }
+
+    /// Runs the blocking part of an open on its own thread; `poll_open`
+    /// picks up the result. At most one open runs at a time.
+    fn spawn_open(&mut self, pending: PendingOpen) {
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new()
             .name("rs-term-open".into())
@@ -74,9 +105,23 @@ impl App {
                 let _ = tx.send(pending.open());
             }) {
             Ok(_) => self.opening = Some(rx),
-            Err(error) => self.session.set_message(Message::error(format!(
-                "Cannot start the connect thread (OS: {error})"
-            ))),
+            Err(error) => {
+                self.session.disconnect();
+                self.session.set_message(Message::error(format!(
+                    "Cannot start the connect thread (OS: {error})"
+                )));
+            }
+        }
+    }
+
+    /// A waiting session (port lost, or released) reopens the port when the
+    /// core says it is time, on the same thread an ordinary connect uses.
+    pub(super) fn poll_reopen(&mut self) {
+        if self.opening.is_some() {
+            return;
+        }
+        if let Some(pending) = self.session.due_reopen(Instant::now()) {
+            self.spawn_open(pending);
         }
     }
 

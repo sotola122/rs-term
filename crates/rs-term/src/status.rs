@@ -35,6 +35,8 @@ pub static PREFIX_KEYS: LazyLock<String> = LazyLock::new(|| {
 pub enum LinkState {
     Disconnected,
     Opening,
+    /// Closed and about to be reopened: after a loss, or a release.
+    Waiting,
     Open,
     Lost,
 }
@@ -43,7 +45,7 @@ impl LinkState {
     fn symbol(self) -> &'static str {
         match self {
             Self::Disconnected => "-",
-            Self::Opening => "~",
+            Self::Opening | Self::Waiting => "~",
             Self::Open => "*",
             Self::Lost => "!",
         }
@@ -52,7 +54,7 @@ impl LinkState {
     fn color(self, ui: &UiColors) -> Color {
         match self {
             Self::Open => color(ui.ok),
-            Self::Opening => color(ui.warn),
+            Self::Opening | Self::Waiting => color(ui.warn),
             Self::Lost => color(ui.error),
             Self::Disconnected => color(ui.muted),
         }
@@ -368,6 +370,7 @@ mod tests {
         for (link, symbol, rgb) in [
             (LinkState::Open, "*", ui.ok),
             (LinkState::Opening, "~", ui.warn),
+            (LinkState::Waiting, "~", ui.warn),
             (LinkState::Lost, "!", ui.error),
             (LinkState::Disconnected, "-", ui.muted),
         ] {
@@ -497,6 +500,7 @@ mod tests {
         for link in [
             LinkState::Disconnected,
             LinkState::Opening,
+            LinkState::Waiting,
             LinkState::Open,
             LinkState::Lost,
         ] {

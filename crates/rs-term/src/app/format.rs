@@ -1,8 +1,11 @@
 //! Status line and message texts built from the session state.
 
+use std::path::Path;
+use std::time::Duration;
+
 use rs_term_core::{
-    DataBits, Flow, Link, LogSession, LogTarget, Parity, SerialParams, SessionError, StopBits,
-    MAX_PENDING,
+    DataBits, Flow, Link, LogSession, LogTarget, Parity, SendSettings, SerialParams, SessionError,
+    StopBits, WaitReason, MAX_PENDING,
 };
 
 use crate::status::LinkState;
@@ -69,10 +72,59 @@ fn stop_label(stop: StopBits) -> &'static str {
 
 pub(super) fn link_state(link: &Link) -> LinkState {
     match link {
-        Link::Opening { .. } | Link::Waiting { .. } => LinkState::Opening,
+        Link::Opening { .. } => LinkState::Opening,
+        Link::Waiting { .. } => LinkState::Waiting,
         Link::Open { .. } => LinkState::Open,
         Link::Lost { .. } => LinkState::Lost,
         Link::Disconnected => LinkState::Disconnected,
+    }
+}
+
+/// What the status line says about a port that is closed on purpose or
+/// waits to be reopened, when no message is on screen.
+pub(super) fn waiting_text(link: &Link) -> Option<String> {
+    match link {
+        Link::Waiting {
+            params,
+            reason: WaitReason::Lost(_),
+        } => Some(format!("Waiting for {}", params.path)),
+        Link::Waiting {
+            reason: WaitReason::Released,
+            ..
+        } => Some("Released".into()),
+        _ => None,
+    }
+}
+
+pub(super) fn released_text(path: &str) -> String {
+    format!("Released {path}; reopening when it is free")
+}
+
+pub(super) fn stopped_waiting_text(path: &str) -> String {
+    format!("Stopped waiting for {path}")
+}
+
+/// The character and line delays of a paced send, or `None` when both are
+/// zero and the bytes go out in one piece.
+pub(super) fn send_pace(send: &SendSettings) -> Option<(Duration, Duration)> {
+    if send.char_delay_ms == 0 && send.line_delay_ms == 0 {
+        return None;
+    }
+    Some((
+        Duration::from_millis(send.char_delay_ms),
+        Duration::from_millis(send.line_delay_ms),
+    ))
+}
+
+/// The message of a file send; `path` is shown as its file name.
+pub(super) fn sending_text(path: &str, bytes: usize) -> String {
+    let name = Path::new(path)
+        .file_name()
+        .map_or(path.to_string(), |name| name.to_string_lossy().into_owned());
+    if bytes == 1 {
+        format!("Sending {name} (1 byte)")
+    } else {
+        format!("Sending {name} ({bytes} bytes)")
     }
 }
 
