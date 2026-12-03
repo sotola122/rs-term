@@ -38,6 +38,7 @@ pub(super) const ZRPOS: u8 = 9;
 pub(super) const ZDATA: u8 = 10;
 pub(super) const ZEOF: u8 = 11;
 pub(super) const ZFERR: u8 = 12;
+pub(super) const ZCRC: u8 = 13;
 pub(super) const ZCHALLENGE: u8 = 14;
 pub(super) const ZCOMPL: u8 = 15;
 pub(super) const ZCAN: u8 = 16;
@@ -111,7 +112,7 @@ pub(super) fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0, |crc, &b| crc32_update(crc, b))
 }
 
-fn crc32_update(crc: u32, byte: u8) -> u32 {
+pub(super) fn crc32_update(crc: u32, byte: u8) -> u32 {
     (crc >> 8) ^ CRC32_TABLE[usize::from(crc as u8 ^ byte)]
 }
 

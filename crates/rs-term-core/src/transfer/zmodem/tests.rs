@@ -775,6 +775,41 @@ fn sender_follows_zskip_zrpos_and_znak() {
 }
 
 #[test]
+fn sender_answers_zcrc_with_the_file_crc32_and_carries_on() {
+    let src = TempDir::new("src");
+    let data = pattern(3000, 5);
+    let t0 = Instant::now();
+    let mut sender = one_file_sender(&src, t0);
+    sender.take_output();
+    sender.feed(&hex(Header::zrinit(CANFDX | CANOVIO | CANFC32, 0)), t0);
+    assert_eq!(headers(&sender.take_output())[0].kind, ZFILE);
+
+    // 0 asks for the whole file, N for its first N bytes.
+    sender.feed(&hex(Header::pos(ZCRC, 0)), t0);
+    assert_eq!(
+        headers(&sender.take_output()),
+        [Header::pos(ZCRC, crc32(&data))]
+    );
+    sender.feed(&hex(Header::pos(ZCRC, 1000)), t0);
+    assert_eq!(
+        headers(&sender.take_output()),
+        [Header::pos(ZCRC, crc32(&data[..1000]))]
+    );
+    assert_eq!(sender.poll(t0), TransferStatus::Running);
+
+    // The transfer goes on from the receiver's decision.
+    sender.feed(&hex(Header::pos(ZRPOS, 1000)), t0);
+    let events = decode(&sender.take_output());
+    assert_eq!(events[0], Event::Header(Header::pos(ZDATA, 1000)));
+    assert_eq!(events.last(), Some(&Event::Header(Header::pos(ZEOF, 3000))));
+    sender.feed(&hex(Header::zrinit(CANFDX | CANOVIO | CANFC32, 0)), t0);
+    assert_eq!(headers(&sender.take_output()), [Header::pos(ZFIN, 0)]);
+    sender.feed(&hex(Header::pos(ZFIN, 0)), t0);
+    assert_eq!(sender.take_output(), b"OO");
+    assert!(matches!(sender.poll(t0), TransferStatus::Done(_)));
+}
+
+#[test]
 fn sender_gives_up_on_endless_zrpos_at_one_position() {
     let src = TempDir::new("src");
     let t0 = Instant::now();

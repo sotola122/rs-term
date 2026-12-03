@@ -268,6 +268,8 @@ Start the other side first or right after: the receiver repeats its start reques
 
 A macro is a text file of commands, a subset of the Tera Term macro language (TTL). Prefix then `m` asks for a path (it starts with the current directory) and runs the file; `--macro PATH` runs one once the connect has started. The file is UTF-8. While it runs the status line shows `MACRO <file>`; prefix then `m` again stops it. Only one macro runs at a time. An error ends the macro and the status line shows it with the line number, for example `Macro login.ttl: line 4: unknown command 'sendln2'`. The whole file is checked before anything is sent.
 
+A file transfer and a macro do not run together: starting a transfer (prefix then `x`) while a macro runs is refused with a status message. A macro started while a transfer runs is held: it sends nothing until the transfer ends, and its clock stands still, so a `wait` or `pause` does not run out during the transfer.
+
 A macro does not run while the port is being opened. It does not wait for a closed port: a send without an open port ends the macro with that error. Received text is kept for `wait` (up to 64 KiB); it is also shown and logged as usual. Sends use the session encoding and local echo and follow `send.char_delay_ms` / `send.line_delay_ms`, but there is no newline conversion and no bracketed-paste markers: a `#13` is a CR byte, and `sendln` adds the transmit newline.
 
 ```
@@ -360,7 +362,7 @@ A request is one UTF-8 line. In `TEXT`, write `\r`, `\n`, `\t`, `\\` and `\xHH` 
 
 Text is waited for only from the moment the request arrives. A script that sends a command and then expects its answer in a second request can miss a fast reply; keep one connection open for `subscribe`, or start `expect` first.
 
-The text that `read`, `expect` and `subscribe` see is the received text decoded in the session encoding, without terminal escape sequences; carriage returns and line feeds appear as `\r` and `\n` (a device that ends lines with CR LF answers `OK\r\n`). `send`, `sendln` and `sendhex` fail with `err` when the port is not open or the text cannot be encoded; with `[send]` delays set (see Configuration) `send` and `sendln` are paced as a paste is.
+The text that `read`, `expect` and `subscribe` see is the received text decoded in the session encoding, without terminal escape sequences; carriage returns and line feeds appear as `\r` and `\n` (a device that ends lines with CR LF answers `OK\r\n`). While a file transfer owns the line, `send`, `sendln`, `sendhex` and `break` reply `err transfer in progress` and send nothing; `status` works, and `read`, `expect` and `subscribe` keep running but see no text, because the transfer takes the received bytes. `send`, `sendln` and `sendhex` fail with `err` when the port is not open or the text cannot be encoded; with `[send]` delays set (see Configuration) `send` and `sendln` are paced as a paste is.
 
 ### Replies
 

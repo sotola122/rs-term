@@ -47,6 +47,12 @@ impl App {
         if self.transfer.active.is_some() {
             return self.cancel_transfer();
         }
+        if self.macro_run.is_some() {
+            self.session.set_message(Message::error(
+                "A macro is running; stop it before a transfer",
+            ));
+            return;
+        }
         if !matches!(self.session.link(), Link::Open { .. }) {
             self.session
                 .set_message(Message::error("No open port to transfer on"));
@@ -59,6 +65,38 @@ impl App {
     /// A transfer owns the line: nothing else may write to the port.
     pub(super) fn transfer_active(&self) -> bool {
         self.transfer.active.is_some()
+    }
+
+    /// A transfer that never ends by itself, for tests of what runs next to it.
+    #[cfg(test)]
+    pub(super) fn begin_stub_transfer(&mut self) {
+        struct Stub;
+        impl Transfer for Stub {
+            fn feed(&mut self, _: &[u8], _: Instant) {}
+            fn poll(&mut self, _: Instant) -> TransferStatus {
+                TransferStatus::Running
+            }
+            fn take_output(&mut self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn progress(&self) -> TransferProgress {
+                TransferProgress::default()
+            }
+            fn cancel(&mut self) {}
+        }
+        self.session.set_raw_capture(true);
+        self.transfer.active = Some(Active {
+            transfer: Box::new(Stub),
+            protocol: Protocol::Xmodem,
+            receive: false,
+            progress: TransferProgress::default(),
+            cancelled: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn end_stub_transfer(&mut self) {
+        self.end_transfer(Ok("done".into()));
     }
 
     fn chosen(&self) -> Protocol {

@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rs_term_core::{Input, MacroAction, MacroEngine, Message, Severity};
 
@@ -17,6 +17,13 @@ pub(super) struct MacroRun {
     engine: MacroEngine,
     /// The file name, for the status line and messages.
     name: String,
+    /// When the macro started: the macro's own clock runs from here, minus
+    /// the time a file transfer held the line.
+    start: Instant,
+    /// The time spent waiting out file transfers so far.
+    held: Duration,
+    /// When the current wait for a transfer began.
+    held_since: Option<Instant>,
 }
 
 impl App {
@@ -49,7 +56,13 @@ impl App {
             Ok(engine) => {
                 self.session.set_rx_tap(true);
                 self.session.clear_note();
-                self.macro_run = Some(MacroRun { engine, name });
+                self.macro_run = Some(MacroRun {
+                    engine,
+                    name,
+                    start: Instant::now(),
+                    held: Duration::ZERO,
+                    held_since: None,
+                });
             }
             Err(text) => {
                 let message = Message::error(format!("Macro {name}: {text}"));
@@ -67,13 +80,30 @@ impl App {
     /// Feeds the running macro the text received since the last loop. True
     /// when the screen should be redrawn.
     pub(super) fn macro_tick(&mut self, received: &str) -> bool {
+        self.macro_step(Instant::now(), received)
+    }
+
+    /// While a file transfer owns the line the macro is held: it sends
+    /// nothing, and its clock stands still, so a `wait` timeout does not
+    /// run out during the transfer. It goes on when the transfer ends.
+    fn macro_step(&mut self, now: Instant, received: &str) -> bool {
         if self.opening.is_some() {
             return false;
         }
+        let busy = self.transfer_active();
         let Some(run) = self.macro_run.as_mut() else {
             return false;
         };
-        let actions = run.engine.step(Instant::now(), received);
+        if busy {
+            run.held_since.get_or_insert(now);
+            return false;
+        }
+        if let Some(since) = run.held_since.take() {
+            run.held += now.saturating_duration_since(since);
+        }
+        let own = now.saturating_duration_since(run.start);
+        let clock = run.start + own.saturating_sub(run.held);
+        let actions = run.engine.step(clock, received);
         let any = !actions.is_empty();
         for action in actions {
             if !self.macro_action(action) {
@@ -344,5 +374,58 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.modal, Some(Modal::MacroPath));
         assert_eq!(app.modal_error.as_deref(), Some("Path is empty"));
+    }
+
+    #[test]
+    fn a_macro_waits_for_a_transfer_before_it_sends() {
+        let mut app = app();
+        app.begin_stub_transfer();
+        app.run_macro_file(script("held.ttl", "sendln 'AT'\n"));
+        let t0 = app.macro_run.as_ref().unwrap().start;
+        // The send would fail without a port and end the macro; it is held.
+        assert!(!app.macro_step(t0, ""));
+        assert!(!app.macro_step(t0 + Duration::from_secs(5), ""));
+        assert!(app.macro_run.is_some());
+        app.end_stub_transfer();
+        assert!(app.macro_step(t0 + Duration::from_secs(6), ""));
+        let (severity, text) = note(&app);
+        assert_eq!(severity, Severity::Error);
+        assert!(text.starts_with("Macro held.ttl stopped: "), "{text}");
+    }
+
+    #[test]
+    fn the_wait_timeout_of_a_macro_does_not_run_during_a_transfer() {
+        let mut app = app();
+        app.run_macro_file(script("clock.ttl", "timeout = 2\nwait 'ok'\nsendln 'AT'\n"));
+        let t0 = app.macro_run.as_ref().unwrap().start;
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert!(!app.macro_step(at(0), ""));
+        app.begin_stub_transfer();
+        assert!(!app.macro_step(at(1), ""));
+        assert!(!app.macro_step(at(100), ""));
+        app.end_stub_transfer();
+        // One second of the two has passed on the macro's own clock.
+        assert!(!app.macro_step(at(101), ""));
+        assert!(app.macro_run.is_some());
+        // Now it runs out, the wait gives up and the send ends the macro.
+        assert!(app.macro_step(at(103), ""));
+        assert!(app.macro_run.is_none());
+    }
+
+    #[test]
+    fn a_transfer_is_refused_while_a_macro_runs() {
+        let mut app = app();
+        app.run_macro_file(script("busy.ttl", "wait 'x'\n"));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(
+            note(&app),
+            (
+                Severity::Error,
+                "A macro is running; stop it before a transfer".into()
+            )
+        );
+        assert!(app.modal.is_none());
+        assert!(!app.transfer_active());
     }
 }

@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::time::{Instant, UNIX_EPOCH};
 
 use super::frame::{
-    Decoder, Encoder, Event, Header, CANFC32, CANFDX, CANOVIO, ESCCTL, ZABORT, ZACK, ZCAN, ZCRCE,
-    ZCRCG, ZCRCQ, ZCRCW, ZDATA, ZEOF, ZFERR, ZFILE, ZFIN, ZNAK, ZRINIT, ZRPOS, ZRQINIT, ZSKIP,
+    crc32_update, Decoder, Encoder, Event, Header, CANFC32, CANFDX, CANOVIO, ESCCTL, ZABORT, ZACK,
+    ZCAN, ZCRC, ZCRCE, ZCRCG, ZCRCQ, ZCRCW, ZDATA, ZEOF, ZFERR, ZFILE, ZFIN, ZNAK, ZRINIT, ZRPOS,
+    ZRQINIT, ZSKIP,
 };
 use super::{abort_sequence, files_text, MAX_RETRIES, TIMEOUT};
 use crate::transfer::{Transfer, TransferProgress, TransferStatus};
@@ -72,6 +73,19 @@ fn file_mode(meta: &std::fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn file_mode(_: &std::fs::Metadata) -> u32 {
     0o100644
+}
+
+/// CRC-32 of the first `limit` bytes of the file at `path` (all if shorter).
+fn file_crc32(path: &std::path::Path, limit: u64) -> io::Result<u32> {
+    let mut file = File::open(path)?.take(limit);
+    let mut buf = [0u8; 8 * 1024];
+    let mut crc = !0u32;
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(!crc),
+            n => crc = buf[..n].iter().fold(crc, |c, &b| crc32_update(c, b)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,6 +224,7 @@ impl Sender {
                 self.send_zfile();
             }
             (Phase::WaitFile, ZRPOS) => self.start_stream(u64::from(pos)),
+            (Phase::WaitFile, ZCRC) => self.send_file_crc(pos),
             (Phase::WaitFile | Phase::Stream | Phase::WaitAck | Phase::WaitEof, ZSKIP) => {
                 self.next_file(false);
             }
@@ -309,6 +324,20 @@ impl Sender {
         self.need_zdata = true;
         self.since_query = 0;
         self.phase = Phase::Stream;
+    }
+
+    /// Answers the receiver's ZCRC: the CRC-32 of the first `len` bytes of the
+    /// current file, or of the whole file for 0 (the receiver's crash recovery).
+    fn send_file_crc(&mut self, len: u32) {
+        let limit = if len == 0 { u64::MAX } else { u64::from(len) };
+        let entry = &self.files[self.cur];
+        match file_crc32(&entry.path, limit) {
+            Ok(crc) => self.send_hex(Header::pos(ZCRC, crc)),
+            Err(e) => {
+                let msg = format!("{}: {e}", entry.name);
+                self.fail(&msg, true);
+            }
+        }
     }
 
     /// The receiver asks to resume at `pos`.

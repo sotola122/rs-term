@@ -52,6 +52,10 @@ impl App {
     }
 
     fn control_reply(&mut self, action: &Action) -> Reply {
+        let sends = !matches!(action, Action::Status);
+        if sends && self.transfer_active() {
+            return Reply::err("transfer in progress");
+        }
         let sent = match action {
             Action::Send(text) => self.send_text(text).map(|_| ()),
             Action::SendLn(text) => self.send_text(&format!("{text}\n")).map(|_| ()),
@@ -93,5 +97,54 @@ fn link_word(link: &Link) -> &'static str {
         Link::Waiting { .. } => "waiting",
         Link::Open { .. } => "open",
         Link::Lost { .. } => "lost",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rs_term_core::Settings;
+
+    use super::*;
+    use crate::cli::Cli;
+
+    fn app() -> App {
+        let mut app = App::with_settings(Cli::default(), Settings::default(), None);
+        app.close_modal();
+        app
+    }
+
+    fn error_of(reply: Reply) -> String {
+        match reply {
+            Reply::Err(text) => text,
+            Reply::Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_for_a_control_request_while_a_transfer_runs() {
+        let mut app = app();
+        let actions = [
+            Action::Send("a".into()),
+            Action::SendLn("a".into()),
+            Action::SendHex(vec![0x41]),
+            Action::Break,
+        ];
+        // Without a port the failure is a different one, so the reply tells
+        // that the transfer, not the port, stopped the request.
+        for action in &actions {
+            assert_ne!(error_of(app.control_reply(action)), "transfer in progress");
+        }
+        app.begin_stub_transfer();
+        for action in &actions {
+            assert_eq!(error_of(app.control_reply(action)), "transfer in progress");
+        }
+        assert_eq!(app.session.tx_bytes(), 0);
+        // Status is not a send.
+        assert!(matches!(app.control_reply(&Action::Status), Reply::Ok(_)));
+        app.end_stub_transfer();
+        assert_ne!(
+            error_of(app.control_reply(&actions[0])),
+            "transfer in progress"
+        );
     }
 }
