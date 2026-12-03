@@ -1,16 +1,18 @@
-//! `rs-term [PORT] -b BAUD --data --parity --stop --flow -e sjis|utf8 --log PATH`.
+//! `rs-term [PORT] [OPTIONS]`: serial parameters, startup behavior and settings overrides.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use rs_term_core::{
-    canonical_theme_name, parse_switch, theme_list, AmbiguousWidth, DataBits, Flow, Parity,
-    SessionEncoding, StopBits,
+    canonical_theme_name, parse_receive_newline, parse_switch, parse_transmit_newline, theme_list,
+    AmbiguousWidth, BackspaceKey, DataBits, Flow, Parity, ReceiveNewline, SessionEncoding,
+    StopBits, TransmitNewline,
 };
 
-use crate::keys::Prefix;
+use crate::keys::{command_help, Prefix};
 
-pub const HELP: &str = "\
+const HELP_HEAD: &str = "\
 rs-term - full-screen serial terminal
 Copyright 2026 sotola122
 
@@ -30,8 +32,29 @@ Options:
       --dtr <on|off>          DTR level after opening (default off)
       --rts <on|off>          RTS level after opening (default off; ignored with
                               --flow rtscts, where the driver owns RTS)
+      --reconnect <on|off>    reopen the port by itself after the link is lost
+                              (default on)
   -e, --encoding <sjis|utf8>
+      --local-echo <on|off>   show what is typed locally (default off)
+      --newline-rx <auto|cr|crlf|lf>
+                              how received line ends are read (default auto)
+      --newline-tx <cr|crlf|lf>
+                              what Enter and send-string transmit (default cr)
+      --backspace <bs|del>    byte the Backspace key sends: 0x08 or 0x7F
+                              (default bs)
+      --scrollback <N>        lines of scrollback (0 to 100000, default 10000)
+      --title <TEXT>          pane title template, with {port} {baud} {frame}
+                              {encoding} {state} {device_title}
+                              (default \"rs-term {port}\"; empty leaves the title)
+      --config <PATH>         load this settings file instead of the default one
       --log <PATH>            write a text log to this file from startup
+      --log-binary <PATH>     write a binary log to this file from startup
+                              (not together with --log)
+      --log-timestamp <on|off>
+                              prefix logged lines with their time (default off)
+      --log-append <on|off>   add to an existing log file (default off)
+      --control <NAME>        open a control endpoint with this name
+      --macro <PATH>          run this macro file once the connect has started
       --prefix <ctrl-a>       prefix key (ctrl-LETTER, ctrl-\\, ctrl-]; default ctrl-a)
       --ambiguous-width <1|2|auto>
                               cells for ambiguous-width characters (default auto:
@@ -43,17 +66,26 @@ Options:
                               solarized-dark, solarized-light, one-dark,
                               one-light, kanagawa, kanagawa-lotus, rose-pine,
                               rose-pine-dawn, vesper
+  -V, --version
   -h, --help
+";
 
-Keys after the prefix:
-  c connect   d disconnect   r reconnect   b break
-  l log   L stop log   s send   f file
-  u baud   e encoding   p paste
-  t theme (pick from a list)
-  ? help   q quit   Esc cancel
-  Press the prefix again to send its control byte.
+const HELP_TAIL: &str = "  Press the prefix again to send its control byte.
   Shift+Insert pastes the clipboard without the prefix; Ctrl+V is sent as 0x16.
 ";
+
+/// The `--help` text. The command lines come from the command table.
+pub static HELP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{HELP_HEAD}\nKeys after the prefix:\n{}{HELP_TAIL}",
+        command_help()
+    )
+});
+
+/// `rs-term <version>`, for `--version`.
+pub fn version_line() -> String {
+    format!("rs-term {}", env!("CARGO_PKG_VERSION"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Cli {
@@ -71,7 +103,24 @@ pub struct Cli {
     pub ambiguous_width: Option<AmbiguousWidth>,
     /// The theme's own spelling.
     pub theme: Option<&'static str>,
+    pub reconnect: Option<bool>,
+    /// The pane title template; `Some("")` turns the title off.
+    pub title: Option<String>,
+    pub local_echo: Option<bool>,
+    pub newline_rx: Option<ReceiveNewline>,
+    pub newline_tx: Option<TransmitNewline>,
+    pub scrollback: Option<usize>,
+    /// The settings file to load instead of the default one.
+    pub config: Option<PathBuf>,
+    pub log_binary: Option<PathBuf>,
+    pub log_timestamp: Option<bool>,
+    pub log_append: Option<bool>,
+    pub backspace: Option<BackspaceKey>,
+    pub control: Option<String>,
+    /// The macro file to run once the connect has started.
+    pub macro_file: Option<PathBuf>,
     pub help: bool,
+    pub version: bool,
 }
 
 /// `parse` for the raw process arguments. An argument that is not valid
@@ -121,12 +170,14 @@ where
             index += 1;
             continue;
         }
+        if arg == "-V" || arg == "--version" {
+            cli.version = true;
+            index += 1;
+            continue;
+        }
         let (flag, inline) = split_flag(&arg);
         if is_option(&flag) {
             let value = match inline {
-                Some(value) if value.is_empty() => {
-                    return Err(format!("{flag} needs a value, but it is empty"));
-                }
                 Some(value) => {
                     index += 1;
                     value
@@ -149,6 +200,9 @@ where
         }
         take_port(&mut cli, &arg)?;
         index += 1;
+    }
+    if cli.log.is_some() && cli.log_binary.is_some() {
+        return Err("--log and --log-binary cannot be used together".into());
     }
     Ok(cli)
 }
@@ -180,6 +234,19 @@ fn is_option(flag: &str) -> bool {
             | "--prefix"
             | "--ambiguous-width"
             | "--theme"
+            | "--reconnect"
+            | "--title"
+            | "--local-echo"
+            | "--newline-rx"
+            | "--newline-tx"
+            | "--scrollback"
+            | "--config"
+            | "--log-binary"
+            | "--log-timestamp"
+            | "--log-append"
+            | "--backspace"
+            | "--control"
+            | "--macro"
     )
 }
 
@@ -203,6 +270,10 @@ fn split_flag(arg: &str) -> (String, Option<String>) {
 }
 
 fn apply(cli: &mut Cli, flag: &str, value: &str) -> Result<(), String> {
+    // An empty title is meaningful: it leaves the pane title alone.
+    if value.is_empty() && flag != "--title" {
+        return Err(format!("{flag} needs a value, but it is empty"));
+    }
     match flag {
         "-b" | "--baud" => cli.baud = Some(parse_baud(value)?),
         "--data" => {
@@ -246,6 +317,40 @@ fn apply(cli: &mut Cli, flag: &str, value: &str) -> Result<(), String> {
                 format!("Theme `{}` must be one of: {}", lower(value), theme_list())
             })?)
         }
+        "--reconnect" | "--local-echo" | "--log-timestamp" | "--log-append" => {
+            let on = switch(flag, value)?;
+            match flag {
+                "--reconnect" => cli.reconnect = Some(on),
+                "--local-echo" => cli.local_echo = Some(on),
+                "--log-timestamp" => cli.log_timestamp = Some(on),
+                _ => cli.log_append = Some(on),
+            }
+        }
+        "--title" => cli.title = Some(value.to_string()),
+        "--newline-rx" => {
+            cli.newline_rx = Some(parse_receive_newline(value).ok_or_else(|| {
+                format!(
+                    "Receive newline `{}` must be auto, cr, crlf or lf",
+                    lower(value)
+                )
+            })?)
+        }
+        "--newline-tx" => {
+            cli.newline_tx = Some(parse_transmit_newline(value).ok_or_else(|| {
+                format!("Transmit newline `{}` must be cr, crlf or lf", lower(value))
+            })?)
+        }
+        "--scrollback" => cli.scrollback = Some(parse_scrollback(value)?),
+        "--config" => cli.config = Some(PathBuf::from(value)),
+        "--log-binary" => cli.log_binary = Some(PathBuf::from(value)),
+        "--backspace" => {
+            cli.backspace = Some(
+                BackspaceKey::parse(value)
+                    .ok_or_else(|| format!("Backspace `{}` must be bs or del", lower(value)))?,
+            )
+        }
+        "--control" => cli.control = Some(value.to_string()),
+        "--macro" => cli.macro_file = Some(PathBuf::from(value)),
         _ => return Err(format!("Unknown option: {flag}")),
     }
     Ok(())
@@ -275,6 +380,16 @@ pub fn parse_baud(text: &str) -> Result<u32, String> {
     Ok(baud)
 }
 
+pub fn parse_scrollback(text: &str) -> Result<usize, String> {
+    let lines: usize = text
+        .parse()
+        .map_err(|_| format!("Scrollback `{text}` is not a number"))?;
+    if lines > 100_000 {
+        return Err("Scrollback is out of range (0 to 100000)".into());
+    }
+    Ok(lines)
+}
+
 const PREFIX_USAGE: &str = "The prefix must be ctrl-LETTER, ctrl-\\ or ctrl-] (for example ctrl-a). Other keys, such as Ctrl+[ which is Esc, cannot be told apart";
 
 pub fn parse_prefix(text: &str) -> Result<Prefix, String> {
@@ -297,6 +412,198 @@ pub fn parse_prefix(text: &str) -> Result<Prefix, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_new_switch_options_take_on_or_off() {
+        let cli = parse(["COM1"]).unwrap();
+        assert_eq!(
+            (
+                cli.reconnect,
+                cli.local_echo,
+                cli.log_timestamp,
+                cli.log_append
+            ),
+            (None, None, None, None)
+        );
+        let cli = parse([
+            "--reconnect=off",
+            "--local-echo",
+            "ON",
+            "--log-timestamp",
+            "on",
+            "--log-append=OFF",
+        ])
+        .unwrap();
+        assert_eq!(cli.reconnect, Some(false));
+        assert_eq!(cli.local_echo, Some(true));
+        assert_eq!(cli.log_timestamp, Some(true));
+        assert_eq!(cli.log_append, Some(false));
+        for flag in [
+            "--reconnect",
+            "--local-echo",
+            "--log-timestamp",
+            "--log-append",
+        ] {
+            let error = parse([flag, "maybe"]).unwrap_err();
+            assert!(
+                error.contains(flag) && error.contains("on or off"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_the_version_option() {
+        assert!(!parse(["COM1"]).unwrap().version);
+        assert!(parse(["--version"]).unwrap().version);
+        assert!(parse(["-V"]).unwrap().version);
+        assert!(!parse(["-V"]).unwrap().help);
+        assert_eq!(
+            version_line(),
+            format!("rs-term {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn the_title_may_be_empty_to_disable_it() {
+        assert_eq!(parse(["COM1"]).unwrap().title, None);
+        let cli = parse(["--title", "{port} @ {baud}"]).unwrap();
+        assert_eq!(cli.title.as_deref(), Some("{port} @ {baud}"));
+        let cli = parse(["--title="]).unwrap();
+        assert_eq!(cli.title.as_deref(), Some(""));
+        let cli = parse(["--title", "", "COM1"]).unwrap();
+        assert_eq!(cli.title.as_deref(), Some(""));
+        assert_eq!(cli.port.as_deref(), Some("COM1"));
+        assert!(parse(["--title"]).is_err());
+    }
+
+    #[test]
+    fn parses_the_newline_options() {
+        let cli = parse(["COM1"]).unwrap();
+        assert_eq!((cli.newline_rx, cli.newline_tx), (None, None));
+        for (text, expect) in [
+            ("auto", ReceiveNewline::Auto),
+            ("CR", ReceiveNewline::Cr),
+            ("crlf", ReceiveNewline::CrLf),
+            ("lf", ReceiveNewline::Lf),
+        ] {
+            let cli = parse(["--newline-rx", text]).unwrap();
+            assert_eq!(cli.newline_rx, Some(expect), "{text}");
+        }
+        for (text, expect) in [
+            ("cr", TransmitNewline::Cr),
+            ("CRLF", TransmitNewline::CrLf),
+            ("lf", TransmitNewline::Lf),
+        ] {
+            let cli = parse(["--newline-tx", text]).unwrap();
+            assert_eq!(cli.newline_tx, Some(expect), "{text}");
+        }
+        let error = parse(["--newline-rx", "nl"]).unwrap_err();
+        assert!(error.contains("auto, cr, crlf or lf"), "{error}");
+        // `auto` is a receive setting only.
+        let error = parse(["--newline-tx", "auto"]).unwrap_err();
+        assert!(error.contains("cr, crlf or lf"), "{error}");
+    }
+
+    #[test]
+    fn parses_the_scrollback_option() {
+        assert_eq!(parse(["COM1"]).unwrap().scrollback, None);
+        assert_eq!(parse(["--scrollback", "0"]).unwrap().scrollback, Some(0));
+        assert_eq!(
+            parse(["--scrollback=100000"]).unwrap().scrollback,
+            Some(100_000)
+        );
+        for bad in ["100001", "-1", "x", "1.5"] {
+            let error = parse([format!("--scrollback={bad}")]).unwrap_err();
+            assert!(error.contains("Scrollback"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn parses_the_path_options() {
+        let cli = parse(["COM1"]).unwrap();
+        assert_eq!(
+            (cli.config, cli.log_binary, cli.macro_file),
+            (None, None, None)
+        );
+        let cli = parse([
+            "--config",
+            "my.toml",
+            "--log-binary=run.bin",
+            "--macro",
+            "boot.macro",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("my.toml")));
+        assert_eq!(cli.log_binary, Some(PathBuf::from("run.bin")));
+        assert_eq!(cli.macro_file, Some(PathBuf::from("boot.macro")));
+        for flag in ["--config", "--log-binary", "--macro", "--control"] {
+            assert!(parse([flag]).is_err(), "{flag}");
+            assert!(parse([format!("{flag}=")]).is_err(), "{flag}=");
+        }
+    }
+
+    #[test]
+    fn the_binary_log_and_the_text_log_exclude_each_other() {
+        let error = parse(["--log", "a.log", "--log-binary", "a.bin"]).unwrap_err();
+        assert!(
+            error.contains("--log") && error.contains("--log-binary"),
+            "{error}"
+        );
+        let error = parse(["--log-binary=a.bin", "--log=a.log"]).unwrap_err();
+        assert!(error.contains("cannot be used together"), "{error}");
+        assert!(parse(["--log", "a.log", "--log-timestamp", "on"]).is_ok());
+    }
+
+    #[test]
+    fn parses_the_backspace_and_control_options() {
+        assert_eq!(parse(["COM1"]).unwrap().backspace, None);
+        assert_eq!(
+            parse(["--backspace", "del"]).unwrap().backspace,
+            Some(BackspaceKey::Del)
+        );
+        assert_eq!(
+            parse(["--backspace=BS"]).unwrap().backspace,
+            Some(BackspaceKey::Bs)
+        );
+        let error = parse(["--backspace", "ctrl-h"]).unwrap_err();
+        assert!(error.contains("bs or del"), "{error}");
+        assert_eq!(parse(["COM1"]).unwrap().control, None);
+        assert_eq!(
+            parse(["--control", "bench1"]).unwrap().control.as_deref(),
+            Some("bench1")
+        );
+    }
+
+    #[test]
+    fn help_lists_every_option_and_every_command_key() {
+        for option in [
+            "--version",
+            "--reconnect",
+            "--title",
+            "--local-echo",
+            "--newline-rx",
+            "--newline-tx",
+            "--scrollback",
+            "--config",
+            "--log-binary",
+            "--log-timestamp",
+            "--log-append",
+            "--backspace",
+            "--control",
+            "--macro",
+        ] {
+            assert!(HELP.contains(option), "{option}");
+        }
+        let keys = HELP
+            .split_once("Keys after the prefix:")
+            .map(|(_, keys)| keys)
+            .expect("the keys section");
+        for spec in crate::keys::COMMANDS {
+            let line = format!("  {:<5}{}", spec.key_text(), spec.help);
+            assert!(keys.contains(&line), "{line}");
+        }
+    }
 
     #[test]
     fn parses_the_serial_command_line() {

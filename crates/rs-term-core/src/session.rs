@@ -10,6 +10,13 @@
 //! command sender is dropped and the thread is reaped by `tick`. Only
 //! `close` (and `Drop`) wait, and only for `CLOSE_WAIT`, so the port is
 //! really released before the process exits.
+//!
+//! A port can also be closed and reopened by the session itself. With
+//! `set_reconnect` a lost port makes the link `Waiting`; `release` hands the
+//! port over to another program the same way. The core never opens in the
+//! background: the frontend polls `due_reopen`, runs the returned
+//! `PendingOpen` on its open thread and hands the result to `finish_connect`,
+//! exactly like a manual connect. A failed attempt stays `Waiting`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -17,22 +24,26 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::codec::{self, Newline, PastePiece, SessionEncoding};
+use crate::config::BackspaceKey;
 use crate::error::{LogError, OpenError, PortError, SessionError};
 use crate::log::{LogCommand, LogEngine, LogSession};
-use crate::screen::{Screen, ScreenSnapshot};
+use crate::screen::{DeviceEvents, Screen, ScreenSnapshot, TermModes};
 #[cfg(test)]
 use crate::serial::PortIo;
 use crate::serial::{self, Command, SerialParams, WorkerHandle};
+use crate::theme::{default_palette, TerminalPalette};
 
 mod input;
 mod link;
 #[cfg(test)]
 mod tests;
 
-use input::key_bytes;
-pub use input::{encode_key, line_to_viewport, viewport_to_line, Direction, Input, KeyInput};
-use link::{join_bounded, Opener, CLOSE_WAIT, SHUTDOWN_WAIT};
-pub use link::{EventRx, IoEvent, Link, OpenedPort, PendingOpen};
+pub use input::{
+    encode_key, encode_mouse, focus_report, line_to_viewport, viewport_to_line, Direction, Input,
+    KeyInput, KeypadKey, Modifiers, MouseButton, MouseKind, MouseReport,
+};
+use link::{join_bounded, Opener, Recovery, Wait, CLOSE_WAIT, PROBE_EVERY, SHUTDOWN_WAIT};
+pub use link::{EventRx, IoEvent, Link, OpenedPort, PendingOpen, ReconnectPolicy, WaitReason};
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -42,6 +53,11 @@ pub struct SessionConfig {
     pub local_echo: bool,
     /// Ambiguous-width characters take two cells (already resolved).
     pub ambiguous_wide: bool,
+    /// The byte the Backspace key sends.
+    pub backspace: BackspaceKey,
+    /// The theme colors a color query (OSC 4, 10, 11, 12 with `?`) answers
+    /// when the remote has not changed them.
+    pub palette: TerminalPalette,
 }
 
 impl Default for SessionConfig {
@@ -56,6 +72,8 @@ impl Default for SessionConfig {
             newline: Newline::default(),
             local_echo: false,
             ambiguous_wide: false,
+            backspace: BackspaceKey::Bs,
+            palette: default_palette(),
         }
     }
 }
@@ -116,6 +134,7 @@ pub struct Session {
     encoding: SessionEncoding,
     newline: Newline,
     local_echo: bool,
+    backspace: BackspaceKey,
     link: Link,
     params: SerialParams,
     worker: Option<WorkerHandle>,
@@ -132,6 +151,9 @@ pub struct Session {
     /// Bytes the port threads of every connection have written. Shared with
     /// the workers, so a disconnect or a cancel needs no bookkeeping.
     tx_bytes: Arc<AtomicU64>,
+    recovery: Recovery,
+    /// Title, bell and clipboard events since `take_device_events`.
+    device: DeviceEvents,
 }
 
 impl Session {
@@ -143,12 +165,14 @@ impl Session {
             config.encoding,
             config.newline,
             config.ambiguous_wide,
+            config.palette,
         );
         Self {
             screen,
             encoding: config.encoding,
             newline: config.newline,
             local_echo: config.local_echo,
+            backspace: config.backspace,
             link: Link::Disconnected,
             params: SerialParams::default(),
             worker: None,
@@ -162,6 +186,8 @@ impl Session {
             info_ttl: INFO_NOTE_TTL,
             rx_bytes: 0,
             tx_bytes: Arc::new(AtomicU64::new(0)),
+            recovery: Recovery::default(),
+            device: DeviceEvents::default(),
         }
     }
 
@@ -186,6 +212,13 @@ impl Session {
         if matches!(self.link, Link::Opening { .. } | Link::Open { .. }) {
             return Err(OpenError::AlreadyOpen);
         }
+        self.recovery.wait = None;
+        Ok(self.start_open(serial, opener))
+    }
+
+    /// The part of a connect that a retry shares: stop the old thread, move
+    /// to `Opening` and hand out the blocking half.
+    fn start_open(&mut self, serial: SerialParams, opener: Opener) -> PendingOpen {
         self.stop_worker();
         self.reset_stream();
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -195,12 +228,12 @@ impl Session {
         self.params = serial.clone();
         let previous = self.reaping.drain(..).map(|(handle, _)| handle).collect();
         self.reap_warned = false;
-        Ok(PendingOpen {
+        PendingOpen {
             params: serial,
             generation,
             previous,
             opener,
-        })
+        }
     }
 
     /// Finish an open on the UI thread. An open that was overtaken by a
@@ -215,15 +248,10 @@ impl Session {
                 let (worker, channels) =
                     match serial::spawn(port, current, Arc::clone(&self.tx_bytes)) {
                         Ok(started) => started,
-                        Err(error) => {
-                            self.link = Link::Disconnected;
-                            let error = OpenError::Port(error);
-                            self.note =
-                                Some(Message::error(format!("{}: {error}", opened.params.path)));
-                            return Err(error);
-                        }
+                        Err(error) => return Err(self.open_failed(&opened.params.path, error)),
                     };
                 self.worker = Some(worker);
+                self.recovery.wait = None;
                 // A line setting changed while the port was opening (the
                 // baud dialog) waits in `self.params`; the port was opened
                 // with the older values, so apply the wanted ones now.
@@ -243,13 +271,28 @@ impl Session {
                 self.note = None;
                 Ok(EventRx::new(channels))
             }
-            Err(error) => {
-                self.link = Link::Disconnected;
-                let error = OpenError::Port(error);
-                self.note = Some(Message::error(format!("{}: {error}", opened.params.path)));
-                Err(error)
-            }
+            Err(error) => Err(self.open_failed(&opened.params.path, error)),
         }
+    }
+
+    /// An open failed. A retry of a waiting session goes back to waiting
+    /// with the new error as its reason and starts the settle time again; a
+    /// first open ends `Disconnected`.
+    fn open_failed(&mut self, path: &str, error: PortError) -> OpenError {
+        match self.recovery.wait.as_mut() {
+            Some(wait) => {
+                let started = wait.attempt.take().unwrap_or_else(Instant::now);
+                wait.free_since = None;
+                wait.next_try = started + self.recovery.policy.interval;
+                self.link = Link::Waiting {
+                    params: self.params.clone(),
+                    reason: WaitReason::Lost(error.clone()),
+                };
+            }
+            None => self.link = Link::Disconnected,
+        }
+        self.note = Some(Message::error(format!("{path}: {error}")));
+        OpenError::Port(error)
     }
 
     #[cfg(test)]
@@ -270,6 +313,7 @@ impl Session {
         if matches!(self.link, Link::Opening { .. }) {
             self.generation.fetch_add(1, Ordering::Relaxed);
         }
+        self.recovery.wait = None;
         self.stop_worker();
         self.reset_stream();
         self.link = Link::Disconnected;
@@ -336,13 +380,17 @@ impl Session {
         }
     }
 
-    /// Periodic work, about once a second: flush a quiet log and reap port
+    /// Periodic work, about once a second: flush a quiet log, hand held-back
+    /// commands to a port thread whose queue has room again, and reap port
     /// threads that were asked to stop.
     pub fn tick(&mut self) {
         if self.info_expired() {
             self.clear_note();
         }
         self.log.tick();
+        if let Some(worker) = self.worker.as_mut() {
+            let _ = worker.flush();
+        }
         let now = Instant::now();
         let mut still = Vec::new();
         for (handle, since) in self.reaping.drain(..) {
@@ -364,14 +412,24 @@ impl Session {
     pub fn apply_rx(&mut self, bytes: &[u8]) {
         self.rx_bytes = self.rx_bytes.saturating_add(bytes.len() as u64);
         self.log.record_binary(bytes);
-        let outcome = self.screen.apply_bytes(bytes);
+        let mut outcome = self.screen.apply_bytes(bytes);
+        self.device.absorb(&mut outcome);
         self.log.record_text(&outcome.text);
-        for note in outcome.notes {
+        self.route_outcome(outcome.notes, outcome.replies, false);
+    }
+
+    /// Show the notes of a screen operation and send its replies. With
+    /// `quiet_closed` a reply that finds no open port is dropped without a
+    /// message: nobody is there to answer.
+    fn route_outcome(&mut self, notes: Vec<String>, replies: Vec<Vec<u8>>, quiet_closed: bool) {
+        for note in notes {
             self.note = Some(Message::error(note));
         }
-        for reply in outcome.replies {
-            if let Err(error) = self.queue_bytes(reply) {
-                self.note = Some(Message::error(error.to_string()));
+        for reply in replies {
+            match self.queue_bytes(reply) {
+                Ok(()) => {}
+                Err(SessionError::NotOpen) if quiet_closed => {}
+                Err(error) => self.note = Some(Message::error(error.to_string())),
             }
         }
     }
@@ -386,33 +444,9 @@ impl Session {
 
     pub fn apply_input(&mut self, input: Input) -> Result<(), SessionError> {
         match input {
-            Input::Key(KeyInput::Char(ch)) => {
-                let text = ch.to_string();
-                let bytes = codec::encode(self.encoding, &text)
-                    .map_err(|ch| SessionError::Unmappable { ch })?;
-                self.queue_encoded(&text, &bytes)
-            }
-            Input::Key(KeyInput::Alt(ch)) => {
-                let encoded = codec::encode(self.encoding, &ch.to_string())
-                    .map_err(|ch| SessionError::Unmappable { ch })?;
-                let mut bytes = vec![0x1B];
-                bytes.extend(encoded);
-                self.queue_bytes(bytes)
-            }
-            Input::Key(KeyInput::Enter) => {
-                // Enter jumps back to the latest output; other keys do not.
-                self.screen.scroll_bottom();
-                let bytes = codec::transmit_newline(self.newline.transmit).to_vec();
-                self.queue_bytes(bytes)?;
-                if self.local_echo {
-                    self.screen.echo_newline();
-                }
-                Ok(())
-            }
-            Input::Key(key) => {
-                let bytes = key_bytes(&key, self.screen.app_cursor())?;
-                self.queue_bytes(bytes)
-            }
+            Input::Key(key) => self.send_key(key),
+            Input::Mouse(report) => self.send_mouse(report),
+            Input::Focus(gained) => self.send_focus(gained),
             Input::Text(text) => self.send_text(&text).map(|_| ()),
             Input::Bytes(bytes) => self.queue_bytes(bytes),
             Input::Break { hold } => self.send_command(Command::Break { hold }),
@@ -423,13 +457,19 @@ impl Session {
         }
     }
 
+    /// The port is gone. With auto-reconnect on the link waits to reopen
+    /// (`Waiting`), otherwise it stays `Lost`.
     pub fn note_port_lost(&mut self, error: PortError) {
-        if let Link::Open { params } = &self.link {
-            self.link = Link::Lost {
-                params: params.clone(),
-                error: error.clone(),
-            };
-            self.note = Some(Message::error(error.to_string()));
+        let Link::Open { params } = &self.link else {
+            return;
+        };
+        let params = params.clone();
+        self.note = Some(Message::error(error.to_string()));
+        if self.recovery.policy.enabled {
+            let first = Instant::now() + self.recovery.policy.interval;
+            self.start_waiting(params, WaitReason::Lost(error), Duration::ZERO, first);
+        } else {
+            self.link = Link::Lost { params, error };
         }
     }
 
@@ -465,11 +505,181 @@ impl Session {
         }
     }
 
-    /// Stop the port thread and keep `Link::Lost`. `disconnect` is the
-    /// transition back to `Disconnected`.
+    /// Stop the port thread and keep the link as `note_port_lost` left it
+    /// (`Lost` or `Waiting`). `disconnect` is the transition back to
+    /// `Disconnected`.
     pub fn release_port(&mut self) {
         self.stop_worker();
         self.reset_stream();
+    }
+
+    /// Turn auto-reconnect on or off. Turning it off makes a session that
+    /// waits after a loss `Lost` again; turning it on makes a `Lost` one
+    /// wait. A session waiting because of `release` is not affected.
+    pub fn set_reconnect(&mut self, policy: ReconnectPolicy) {
+        self.recovery.policy = policy;
+        match self.link.clone() {
+            Link::Waiting {
+                params,
+                reason: WaitReason::Lost(error),
+            } if !policy.enabled => {
+                self.recovery.wait = None;
+                self.link = Link::Lost { params, error };
+            }
+            Link::Lost { params, error } if policy.enabled => {
+                let first = Instant::now() + policy.interval;
+                self.start_waiting(params, WaitReason::Lost(error), Duration::ZERO, first);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn reconnect_policy(&self) -> ReconnectPolicy {
+        self.recovery.policy
+    }
+
+    /// Hand the port over to another program: close it and wait. The port
+    /// is reopened once the device exists and no other process has had it
+    /// open for `settle` without a break (`due_reopen`); with an unchanged
+    /// free port that is `settle` after this call. Works from any state but
+    /// `Disconnected`; `disconnect` cancels the wait.
+    pub fn release(&mut self, settle: Duration) -> Result<(), SessionError> {
+        let params = match &self.link {
+            Link::Open { params }
+            | Link::Opening { params }
+            | Link::Lost { params, .. }
+            | Link::Waiting { params, .. } => params.clone(),
+            Link::Disconnected => return Err(SessionError::NotOpen),
+        };
+        if matches!(self.link, Link::Opening { .. }) {
+            // The open that is running finds itself overtaken.
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stop_worker();
+        self.reset_stream();
+        self.start_waiting(params, WaitReason::Released, settle, Instant::now());
+        self.set_message(Message::info("Port released; reopens once it is free"));
+        Ok(())
+    }
+
+    fn start_waiting(
+        &mut self,
+        params: SerialParams,
+        reason: WaitReason,
+        settle: Duration,
+        next_try: Instant,
+    ) {
+        self.link = Link::Waiting { params, reason };
+        self.recovery.wait = Some(Wait {
+            settle,
+            next_try,
+            next_probe: Instant::now(),
+            free_since: None,
+            attempt: None,
+        });
+    }
+
+    /// Poll while the link is `Waiting`: `Some` when it is time to reopen the
+    /// port. Run `PendingOpen::open` off the UI thread and give the result to
+    /// `finish_connect`. The attempt is due when the retry interval has
+    /// passed, the device exists, no other process holds it, and (after
+    /// `release`) it has been free for the settle time. A port that cannot
+    /// be inspected counts as free; opening it then fails if it is held.
+    pub fn due_reopen(&mut self, now: Instant) -> Option<PendingOpen> {
+        self.due_reopen_with(now, Box::new(serial::open_port))
+    }
+
+    pub(crate) fn due_reopen_with(&mut self, now: Instant, opener: Opener) -> Option<PendingOpen> {
+        let Link::Waiting { params, .. } = &self.link else {
+            return None;
+        };
+        let wait = self.recovery.wait.as_mut()?;
+        if wait.attempt.is_some() || now < wait.next_probe {
+            return None;
+        }
+        wait.next_probe = now + PROBE_EVERY;
+        if !(self.recovery.probe)(&params.path) {
+            wait.free_since = None;
+            return None;
+        }
+        let free_since = *wait.free_since.get_or_insert(now);
+        if now < wait.next_try || now.saturating_duration_since(free_since) < wait.settle {
+            return None;
+        }
+        wait.attempt = Some(now);
+        let params = params.clone();
+        Some(self.start_open(params, opener))
+    }
+
+    /// Apply the events `rx` has queued, up to `budget` bytes of data, and
+    /// report whether anything happened. A port thread that is gone without
+    /// having reported `PortLost` (it panicked) is treated as lost, so
+    /// auto-reconnect applies. `rx` must belong to the current connection.
+    pub fn poll_events(&mut self, rx: &mut EventRx, budget: usize) -> bool {
+        let mut taken = 0usize;
+        let mut any = false;
+        while taken < budget {
+            let Some(event) = rx.try_recv() else {
+                if matches!(self.link, Link::Open { .. }) && rx.is_closed() {
+                    let error = PortError::Io {
+                        message: "Port thread ended unexpectedly".into(),
+                    };
+                    self.apply_event(IoEvent::PortLost(error));
+                    any = true;
+                }
+                break;
+            };
+            if let IoEvent::Data(bytes) = &event {
+                taken += bytes.len();
+            }
+            any = true;
+            self.apply_event(event);
+        }
+        any
+    }
+
+    /// Send `bytes` slowly: `char_delay` after every byte and `line_delay`
+    /// after every line end (instead of `char_delay`; the last byte of the
+    /// transmit newline, so CR for CR and LF for LF and CRLF). Returns the
+    /// bytes queued. The bytes are sent as they are (no encoding, no echo)
+    /// and stay in order with everything typed meanwhile. `Input::Cancel`, a
+    /// disconnect or a lost port ends it; what was not sent is dropped. Both
+    /// delays zero is a plain write.
+    pub fn send_paced(
+        &mut self,
+        bytes: Vec<u8>,
+        char_delay: Duration,
+        line_delay: Duration,
+    ) -> Result<usize, SessionError> {
+        if !matches!(self.link, Link::Open { .. }) {
+            return Err(SessionError::NotOpen);
+        }
+        let queued = bytes.len();
+        if queued > serial::MAX_PENDING {
+            return Err(SessionError::TooLarge {
+                bytes: queued,
+                limit: serial::MAX_PENDING,
+            });
+        }
+        if queued == 0 {
+            return Ok(0);
+        }
+        if char_delay.is_zero() && line_delay.is_zero() {
+            return self.queue_bytes(bytes).map(|()| queued);
+        }
+        let eol = codec::transmit_newline(self.newline.transmit)
+            .last()
+            .copied()
+            .unwrap_or(b'\n');
+        let generation = self.generation.load(Ordering::Relaxed);
+        self.send_command(Command::Paced {
+            generation,
+            bytes,
+            char_delay,
+            line_delay,
+            eol,
+        })?;
+        Ok(queued)
     }
 
     pub fn resize(&mut self, columns: usize, rows: usize) {
@@ -480,13 +690,23 @@ impl Session {
         self.screen.snapshot()
     }
 
+    /// The terminal modes that decide what keys, mouse and focus send.
+    pub fn modes(&self) -> TermModes {
+        self.screen.modes()
+    }
+
+    /// The title, bell and clipboard events since the last call. The
+    /// frontend decides what to do with a clipboard store.
+    pub fn take_device_events(&mut self) -> DeviceEvents {
+        std::mem::take(&mut self.device)
+    }
+
     pub fn set_encoding(&mut self, encoding: SessionEncoding) {
-        let outcome = self.screen.set_encoding(encoding);
+        let mut outcome = self.screen.set_encoding(encoding);
+        self.device.absorb(&mut outcome);
         self.encoding = encoding;
         self.log.record_text(&outcome.text);
-        for note in outcome.notes {
-            self.note = Some(Message::error(note));
-        }
+        self.route_outcome(outcome.notes, outcome.replies, true);
     }
 
     pub fn set_newline(&mut self, newline: Newline) {
@@ -516,6 +736,12 @@ impl Session {
             // Applied by `finish_connect` once the port is open.
             self.params = params.clone();
             self.link = Link::Opening { params };
+            Ok(())
+        } else if let Link::Waiting { reason, .. } = &self.link {
+            // The retry opens with the new settings.
+            let reason = reason.clone();
+            self.params = params.clone();
+            self.link = Link::Waiting { params, reason };
             Ok(())
         } else {
             self.params = params;
@@ -635,31 +861,27 @@ impl Session {
     }
 
     fn send_command(&mut self, command: Command) -> Result<(), SessionError> {
-        let Some(worker) = self.worker.as_ref() else {
+        let Some(worker) = self.worker.as_mut() else {
             return Err(SessionError::NotOpen);
         };
-        worker
-            .commands
-            .try_send(command)
-            .map_err(|_| SessionError::Busy)
+        worker.send(command)
     }
 
-    /// Drop the command sender. The thread sees the channel disconnect and
-    /// returns; nothing here waits (reviews R41, N8). `tick` joins it.
+    /// Ask the port thread to stop. Nothing here waits (reviews R41, N8):
+    /// the thread sees `Shutdown`, or the command channel disconnect, and
+    /// returns; `tick` joins it. Commands held back for it are dropped.
     fn stop_worker(&mut self) {
         let Some(worker) = self.worker.take() else {
             return;
         };
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = worker.commands.try_send(Command::Cancel { generation });
-        let _ = worker.commands.try_send(Command::Shutdown);
-        drop(worker.commands);
-        self.reaping.push((worker.join, Instant::now()));
+        self.reaping.push((worker.stop(generation), Instant::now()));
     }
 
     fn reset_stream(&mut self) {
         let outcome = self.screen.finish_stream();
         self.log.record_text(&outcome.text);
+        self.route_outcome(outcome.notes, outcome.replies, true);
     }
 }
 

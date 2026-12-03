@@ -69,7 +69,7 @@ fn stop_label(stop: StopBits) -> &'static str {
 
 pub(super) fn link_state(link: &Link) -> LinkState {
     match link {
-        Link::Opening { .. } => LinkState::Opening,
+        Link::Opening { .. } | Link::Waiting { .. } => LinkState::Opening,
         Link::Open { .. } => LinkState::Open,
         Link::Lost { .. } => LinkState::Lost,
         Link::Disconnected => LinkState::Disconnected,

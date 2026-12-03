@@ -3,7 +3,9 @@
 use super::format::{baud_changed_text, pasted_text};
 use super::settings::{combine_startup, keep_startup};
 use super::*;
-use rs_term_core::{theme_names, Link, Severity};
+use rs_term_core::{
+    theme_names, BackspaceKey, Link, ReceiveNewline, SessionEncoding, Severity, TransmitNewline,
+};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rs-term-{name}-{}", std::process::id()));
@@ -334,4 +336,278 @@ fn the_default_log_name_without_a_port_has_a_placeholder() {
         .to_string_lossy()
         .into_owned();
     assert!(name.starts_with("rs-term_"), "{name}");
+}
+
+/// An app with no port and no dialog open.
+fn idle_app() -> App {
+    let mut app = App::with_settings(Cli::default(), Settings::default(), None);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.modal.is_none());
+    app
+}
+
+/// The prefix key, then `key`.
+fn prefix_then(app: &mut App, key: char) {
+    press_with(app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    press_with(app, KeyCode::Char(key), KeyModifiers::NONE);
+}
+
+fn note(app: &App) -> (Severity, String) {
+    app.status_view().message.expect("a message")
+}
+
+#[test]
+fn prefix_capital_e_toggles_local_echo_and_says_so() {
+    let mut app = idle_app();
+    assert!(!app.session.local_echo());
+    prefix_then(&mut app, 'E');
+    assert!(app.session.local_echo());
+    assert!(app.settings.terminal.local_echo);
+    assert_eq!(note(&app), (Severity::Info, "Local echo on".into()));
+    prefix_then(&mut app, 'E');
+    assert!(!app.session.local_echo());
+    assert!(!app.settings.terminal.local_echo);
+    assert_eq!(note(&app), (Severity::Info, "Local echo off".into()));
+}
+
+#[test]
+fn prefix_n_cycles_the_receive_newline_only() {
+    let mut app = idle_app();
+    assert_eq!(app.session.newline().receive, ReceiveNewline::Auto);
+    let transmit = app.session.newline().transmit;
+    for (token, expect) in [
+        ("cr", ReceiveNewline::Cr),
+        ("crlf", ReceiveNewline::CrLf),
+        ("lf", ReceiveNewline::Lf),
+        ("auto", ReceiveNewline::Auto),
+    ] {
+        prefix_then(&mut app, 'n');
+        assert_eq!(app.session.newline().receive, expect);
+        assert_eq!(app.settings.newline.receive, expect);
+        assert_eq!(note(&app), (Severity::Info, format!("RX newline: {token}")));
+    }
+    assert_eq!(app.session.newline().transmit, transmit);
+}
+
+#[test]
+fn prefix_capital_n_cycles_the_transmit_newline_only() {
+    let mut app = idle_app();
+    assert_eq!(app.session.newline().transmit, TransmitNewline::Cr);
+    let receive = app.session.newline().receive;
+    for (token, expect) in [
+        ("crlf", TransmitNewline::CrLf),
+        ("lf", TransmitNewline::Lf),
+        ("cr", TransmitNewline::Cr),
+    ] {
+        prefix_then(&mut app, 'N');
+        assert_eq!(app.session.newline().transmit, expect);
+        assert_eq!(app.settings.newline.transmit, expect);
+        assert_eq!(note(&app), (Severity::Info, format!("TX newline: {token}")));
+    }
+    assert_eq!(app.session.newline().receive, receive);
+}
+
+#[test]
+fn commands_of_later_features_report_that_they_are_not_available_yet() {
+    for (key, what) in [
+        ('h', "release port"),
+        ('B', "binary log"),
+        ('x', "file transfer"),
+        ('m', "macro"),
+        ('W', "save settings"),
+        ('/', "search"),
+    ] {
+        let mut app = idle_app();
+        prefix_then(&mut app, key);
+        let (severity, text) = note(&app);
+        assert_eq!(severity, Severity::Warn, "{key}");
+        assert!(
+            text.starts_with("Not available yet:") && text.contains(what),
+            "{key}: {text}"
+        );
+        assert!(app.modal.is_none() && !app.prefix_armed, "{key}");
+    }
+}
+
+#[test]
+fn the_save_command_knows_the_settings_file() {
+    let path = PathBuf::from("/tmp/rs-term-test/settings.toml");
+    let mut app = App::build(
+        Cli::default(),
+        Settings::default(),
+        None,
+        Some(path.clone()),
+    );
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.settings_path, Some(path.clone()));
+    prefix_then(&mut app, 'W');
+    assert!(note(&app).1.contains(&path.display().to_string()));
+}
+
+#[test]
+fn startup_options_for_later_features_reach_their_methods() {
+    let cli = Cli {
+        macro_file: Some(PathBuf::from("boot.macro")),
+        ..Cli::default()
+    };
+    let app = App::with_settings(cli, Settings::default(), None);
+    assert!(note(&app).1.contains("macro boot.macro"));
+
+    let cli = Cli {
+        control: Some("bench1".into()),
+        ..Cli::default()
+    };
+    let app = App::with_settings(cli, Settings::default(), None);
+    assert!(note(&app).1.contains("control endpoint bench1"));
+
+    let mut settings = Settings::default();
+    settings.control.name = "from-file".into();
+    let app = App::with_settings(Cli::default(), settings, None);
+    assert!(note(&app).1.contains("control endpoint from-file"));
+
+    let cli = Cli {
+        log_binary: Some(PathBuf::from("run.bin")),
+        ..Cli::default()
+    };
+    let app = App::with_settings(cli, Settings::default(), None);
+    let (severity, text) = note(&app);
+    assert_eq!(severity, Severity::Warn);
+    assert!(text.contains("binary log run.bin"), "{text}");
+}
+
+#[test]
+fn command_line_options_become_the_effective_settings() {
+    let cli = Cli {
+        baud: Some(9600),
+        data_bits: Some(rs_term_core::DataBits::Seven),
+        parity: Some(rs_term_core::Parity::Even),
+        stop_bits: Some(rs_term_core::StopBits::Two),
+        flow: Some(rs_term_core::Flow::RtsCts),
+        dtr: Some(true),
+        rts: Some(true),
+        reconnect: Some(false),
+        encoding: Some(SessionEncoding::Utf8),
+        newline_rx: Some(ReceiveNewline::CrLf),
+        newline_tx: Some(TransmitNewline::Lf),
+        ambiguous_width: Some(rs_term_core::AmbiguousWidth::Two),
+        local_echo: Some(true),
+        scrollback: Some(50),
+        backspace: Some(BackspaceKey::Del),
+        theme: Some("nord"),
+        title: Some("".into()),
+        log_timestamp: Some(true),
+        log_append: Some(true),
+        control: Some("bench1".into()),
+        ..Cli::default()
+    };
+    let app = App::with_settings(cli, Settings::default(), None);
+    let settings = &app.settings;
+    assert_eq!(settings.serial.baud_rate, 9600);
+    assert_eq!(settings.serial.data_bits, rs_term_core::DataBits::Seven);
+    assert_eq!(settings.serial.parity, rs_term_core::Parity::Even);
+    assert_eq!(settings.serial.stop_bits, rs_term_core::StopBits::Two);
+    assert_eq!(settings.serial.flow, rs_term_core::Flow::RtsCts);
+    assert!(settings.serial.dtr && settings.serial.rts);
+    assert!(!settings.serial.reconnect);
+    assert_eq!(settings.encoding, SessionEncoding::Utf8);
+    assert_eq!(settings.newline.receive, ReceiveNewline::CrLf);
+    assert_eq!(settings.newline.transmit, TransmitNewline::Lf);
+    assert_eq!(
+        settings.terminal.ambiguous_width,
+        rs_term_core::AmbiguousWidth::Two
+    );
+    assert!(settings.terminal.local_echo);
+    assert_eq!(settings.terminal.scrollback, 50);
+    assert_eq!(settings.terminal.backspace, BackspaceKey::Del);
+    assert_eq!(settings.terminal.palette, "nord");
+    assert_eq!(settings.terminal.title, "");
+    assert!(settings.log.timestamp && settings.log.append);
+    assert_eq!(settings.control.name, "bench1");
+    // The session starts from the effective values too.
+    assert_eq!(app.session.encoding(), SessionEncoding::Utf8);
+    assert_eq!(app.session.newline(), settings.newline);
+    assert!(app.session.local_echo());
+    assert_eq!(app.session.params().baud_rate, 9600);
+    assert_eq!(app.palette().name, "nord");
+}
+
+#[test]
+fn options_that_were_not_given_leave_the_loaded_settings_alone() {
+    let mut loaded = Settings::default();
+    loaded.serial.baud_rate = 9600;
+    loaded.serial.reconnect = false;
+    loaded.terminal.title = "{state}".into();
+    loaded.terminal.palette = "nord".into();
+    loaded.log.append = true;
+    let mut effective = loaded.clone();
+    settings::apply_cli(&mut effective, &Cli::default());
+    assert_eq!(effective, loaded);
+    let cli = Cli {
+        baud: Some(19_200),
+        ..Cli::default()
+    };
+    settings::apply_cli(&mut effective, &cli);
+    assert_eq!(effective.serial.baud_rate, 19_200);
+    assert!(!effective.serial.reconnect);
+    assert_eq!(effective.terminal.title, "{state}");
+    assert_eq!(effective.terminal.palette, "nord");
+    assert!(effective.log.append);
+}
+
+#[test]
+fn the_config_option_loads_that_file_and_remembers_its_path() {
+    let dir = temp_dir("config-opt");
+    let path = dir.join("alt.toml");
+    std::fs::write(
+        &path,
+        "[serial]\nbaud_rate = 9600\n[send]\nline_delay_ms = 5\n",
+    )
+    .unwrap();
+    let loaded = settings::load_settings(Some(&path));
+    assert!(loaded.note.is_none());
+    assert_eq!(loaded.settings.serial.baud_rate, 9600);
+    assert_eq!(loaded.settings.send.line_delay_ms, 5);
+    assert_eq!(loaded.path.as_deref(), Some(path.as_path()));
+
+    std::fs::write(&path, "bogus = 1\n").unwrap();
+    let loaded = settings::load_settings(Some(&path));
+    assert_eq!(loaded.settings, Settings::default());
+    let note = loaded.note.unwrap();
+    assert!(
+        note.contains("Cannot load") && note.contains("alt.toml"),
+        "{note}"
+    );
+    assert_eq!(loaded.path.as_deref(), Some(path.as_path()));
+
+    let missing = dir.join("missing.toml");
+    let loaded = settings::load_settings(Some(&missing));
+    assert!(loaded.note.unwrap().contains("missing.toml"));
+    assert_eq!(loaded.path.as_deref(), Some(missing.as_path()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_status_line_help_overlay_and_cli_help_list_the_same_commands() {
+    for spec in crate::keys::COMMANDS {
+        let item = format!("{} {}", spec.key_text(), spec.label);
+        assert!(crate::status::PREFIX_COMMANDS.contains(&item), "{item}");
+        let line = format!("  {:<5}{}", spec.key_text(), spec.help);
+        assert!(crate::view::HELP.contains(&line), "{line}");
+        assert!(crate::cli::HELP.contains(&line), "{line}");
+    }
+}
+
+#[test]
+fn changes_made_while_running_update_the_effective_settings() {
+    let mut app = idle_app();
+    app.set_baud(9600);
+    assert_eq!(app.settings.serial.baud_rate, 9600);
+    app.open_text(Modal::Encoding, String::new());
+    app.input = "utf8".into();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.settings.encoding, SessionEncoding::Utf8);
+    prefix_then(&mut app, 't');
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.settings.terminal.palette, "light");
 }

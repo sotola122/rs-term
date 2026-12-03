@@ -7,6 +7,74 @@ use futures_channel::mpsc::{Receiver, UnboundedReceiver};
 
 use crate::error::PortError;
 use crate::serial::{self, PortIo, SerialParams};
+/// Probe of a device: present and not held by another process.
+pub(super) type Probe = Box<dyn Fn(&str) -> bool + Send>;
+
+/// How often a waiting session looks at the device. Scanning `/proc` is not
+/// free, so this is slower than the UI's polling.
+pub(super) const PROBE_EVERY: Duration = Duration::from_millis(500);
+
+/// Whether and how a session reopens its port after it is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    pub enabled: bool,
+    /// Time between two attempts. The first attempt comes this long after
+    /// the loss.
+    pub interval: Duration,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Why a session waits to reopen its port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitReason {
+    /// The port was lost, or the last attempt to reopen it failed with this
+    /// error.
+    Lost(PortError),
+    /// The port was released on purpose (`Session::release`) so another
+    /// program can use it.
+    Released,
+}
+
+/// What a waiting session still needs before it opens the port again.
+pub(super) struct Wait {
+    /// The port must have been free this long without a break.
+    pub settle: Duration,
+    /// Not before this time, whatever the device does.
+    pub next_try: Instant,
+    /// The next time the device is looked at.
+    pub next_probe: Instant,
+    /// Since when the device has been present and not held by another process.
+    pub free_since: Option<Instant>,
+    /// When the attempt that is running began (`Link::Opening`); a failure
+    /// returns to waiting and the next one is due an interval after this.
+    pub attempt: Option<Instant>,
+}
+
+/// Reconnect and hand-over state of a session.
+pub(super) struct Recovery {
+    pub policy: ReconnectPolicy,
+    /// Set while the link is `Waiting`, or `Opening` for a retry.
+    pub wait: Option<Wait>,
+    pub probe: Probe,
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self {
+            policy: ReconnectPolicy::default(),
+            wait: None,
+            probe: Box::new(serial::port_ready),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Link {
@@ -21,6 +89,13 @@ pub enum Link {
         params: SerialParams,
         error: PortError,
     },
+    /// The port is closed and the session reopens it by itself: after a loss
+    /// with auto-reconnect on, or after `Session::release`.
+    /// `Session::due_reopen` says when to try.
+    Waiting {
+        params: SerialParams,
+        reason: WaitReason,
+    },
 }
 
 /// Events of one open port. Status events (loss, failures, pins) come first
@@ -28,6 +103,8 @@ pub enum Link {
 pub struct EventRx {
     data: Receiver<IoEvent>,
     status: UnboundedReceiver<IoEvent>,
+    /// An event `is_closed` took while it looked; `try_recv` returns it first.
+    held: Option<IoEvent>,
 }
 
 impl EventRx {
@@ -35,22 +112,44 @@ impl EventRx {
         Self {
             data: channels.data,
             status: channels.status,
+            held: None,
         }
     }
 
     /// The next event without waiting. `None` means nothing is queued now.
     pub fn try_recv(&mut self) -> Option<IoEvent> {
+        if let Some(event) = self.held.take() {
+            return Some(event);
+        }
         if let Ok(event) = self.status.try_recv() {
             return Some(event);
         }
         self.data.try_recv().ok()
     }
 
-    /// Both channels are closed and empty. A queued event is consumed.
-    #[cfg(test)]
-    pub(super) fn is_closed(&mut self) -> bool {
-        matches!(self.status.try_recv(), Err(error) if error.is_closed())
-            && matches!(self.data.try_recv(), Err(error) if error.is_closed())
+    /// Both channels are closed and empty: the port thread is gone. A thread
+    /// that ended on its own (a panic) leaves no `PortLost` behind, so this
+    /// is how it is noticed. An event found while looking is kept for the
+    /// next `try_recv`, never lost.
+    pub fn is_closed(&mut self) -> bool {
+        if self.held.is_some() {
+            return false;
+        }
+        match self.status.try_recv() {
+            Ok(event) => {
+                self.held = Some(event);
+                return false;
+            }
+            Err(error) if !error.is_closed() => return false,
+            Err(_) => {}
+        }
+        match self.data.try_recv() {
+            Ok(event) => {
+                self.held = Some(event);
+                false
+            }
+            Err(error) => error.is_closed(),
+        }
     }
 }
 

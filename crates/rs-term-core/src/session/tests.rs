@@ -35,6 +35,12 @@ struct PortState {
     fail_apply: bool,
     closed: bool,
     read_delay: Duration,
+    /// How long the port may take no byte before the worker drops the rest.
+    write_timeout: Duration,
+    /// The next read panics (a port thread that dies without `PortLost`).
+    panic_read: bool,
+    /// When each accepted write happened and how many bytes it took.
+    writes: Vec<(Instant, usize)>,
 }
 
 impl PortIo for SharedPort {
@@ -44,6 +50,9 @@ impl PortIo for SharedPort {
             thread::sleep(delay);
         }
         let mut state = lock(&self.inner);
+        if state.panic_read {
+            panic!("fake port thread failure");
+        }
         match state.reads.pop_front() {
             Some(Ok(bytes)) => {
                 let count = bytes.len().min(buf.len());
@@ -72,7 +81,12 @@ impl PortIo for SharedPort {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "write wait"));
         }
         state.written.extend_from_slice(&buf[..count]);
+        state.writes.push((Instant::now(), count));
         Ok(count)
+    }
+
+    fn write_timeout(&self) -> Duration {
+        lock(&self.inner).write_timeout
     }
 
     fn apply(&mut self, params: &SerialParams) -> Result<(), PortError> {
@@ -817,6 +831,9 @@ fn empty_state() -> PortState {
         fail_apply: false,
         closed: false,
         read_delay: Duration::ZERO,
+        write_timeout: serial::WRITE_TIMEOUT,
+        panic_read: false,
+        writes: Vec::new(),
     }
 }
 
@@ -1166,4 +1183,1153 @@ fn a_path_change_while_opening_is_still_refused() {
     };
     assert!(session.set_serial_params(other).is_err());
     assert_eq!(session.params().path, "COM9");
+}
+
+// ---------------------------------------------------------------------------
+// Auto-reconnect, release, worker death, write timeout, paced send, backlog.
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::AtomicBool;
+
+const SEC: Duration = Duration::from_secs(1);
+
+fn com3() -> SerialParams {
+    SerialParams {
+        path: "COM3".into(),
+        ..SerialParams::default()
+    }
+}
+
+fn lost_read() -> PortState {
+    PortState {
+        reads: VecDeque::from([Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone"))]),
+        ..empty_state()
+    }
+}
+
+fn reconnecting(interval: Duration) -> Session {
+    let mut session = session();
+    session.set_reconnect(ReconnectPolicy {
+        enabled: true,
+        interval,
+    });
+    session.recovery.probe = Box::new(|_| true);
+    session
+}
+
+/// Wait for the `PortLost` of a fake port that was set up to fail, and route
+/// it like the frontend does.
+fn lose_port(session: &mut Session, rx: &mut EventRx) {
+    match wait_event(rx) {
+        Some(event @ IoEvent::PortLost(_)) => session.apply_event(event),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn failing_open(text: &'static str) -> Opener {
+    Box::new(move |_| {
+        Err(PortError::Io {
+            message: text.into(),
+        })
+    })
+}
+
+#[test]
+fn a_lost_port_waits_and_is_reopened_when_due() {
+    let (_first, open) = open_shared(lost_read());
+    let mut session = reconnecting(2 * SEC);
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    assert!(matches!(
+        session.link(),
+        Link::Waiting { params, reason: WaitReason::Lost(_) } if params.path == "COM3"
+    ));
+    assert!(session
+        .note()
+        .is_some_and(|note| note.severity == Severity::Error));
+    assert!(matches!(
+        session.apply_input(Input::Bytes(b"x".to_vec())),
+        Err(SessionError::NotOpen)
+    ));
+
+    let base = Instant::now();
+    assert!(
+        session
+            .due_reopen_with(base, failing_open("unused"))
+            .is_none(),
+        "interval not over"
+    );
+    let (second, open) = open_shared(empty_state());
+    let pending = session
+        .due_reopen_with(base + 3 * SEC, Box::new(open))
+        .expect("due after the interval");
+    assert!(matches!(session.link(), Link::Opening { .. }));
+    assert!(
+        session
+            .due_reopen_with(base + 10 * SEC, failing_open("unused"))
+            .is_none(),
+        "one attempt at a time"
+    );
+    let mut rx = session.finish_connect(pending.open()).unwrap();
+    assert!(matches!(session.link(), Link::Open { params } if params.path == "COM3"));
+    assert!(session.recovery.wait.is_none());
+    assert_eq!(lock(&second).opened_with.as_ref().unwrap().path, "COM3");
+    session.apply_input(Input::Bytes(b"hi".to_vec())).unwrap();
+    assert_eq!(wait_written(&second, 2), b"hi");
+    // The new port is lost again: the policy still applies.
+    lock(&second)
+        .reads
+        .push_back(Err(io::Error::new(io::ErrorKind::BrokenPipe, "again")));
+    lose_port(&mut session, &mut rx);
+    assert!(matches!(session.link(), Link::Waiting { .. }));
+}
+
+#[test]
+fn a_failed_retry_stays_waiting_with_the_new_reason() {
+    let (_first, open) = open_shared(lost_read());
+    let mut session = reconnecting(2 * SEC);
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    let base = Instant::now();
+    let pending = session
+        .due_reopen_with(base + 3 * SEC, failing_open("Port not found"))
+        .unwrap();
+    let error = session
+        .finish_connect(pending.open())
+        .err()
+        .expect("the open fails");
+    assert!(matches!(error, OpenError::Port(_)));
+    match session.link() {
+        Link::Waiting {
+            reason: WaitReason::Lost(PortError::Io { message }),
+            ..
+        } => assert_eq!(message, "Port not found"),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(session
+        .note()
+        .is_some_and(|note| note.text.contains("Port not found")));
+    // The next attempt is an interval after the failed one, not at once.
+    let (_second, open) = open_shared(empty_state());
+    assert!(session
+        .due_reopen_with(base + 4 * SEC, failing_open("unused"))
+        .is_none());
+    let pending = session
+        .due_reopen_with(base + 6 * SEC, Box::new(open))
+        .expect("an interval after the failed attempt");
+    session.finish_connect(pending.open()).unwrap();
+    assert!(matches!(session.link(), Link::Open { .. }));
+}
+
+#[test]
+fn a_missing_or_busy_device_is_not_tried() {
+    let (_first, open) = open_shared(lost_read());
+    let mut session = reconnecting(SEC);
+    let present = Arc::new(AtomicBool::new(false));
+    let probe = Arc::clone(&present);
+    session.recovery.probe = Box::new(move |_| probe.load(Ordering::SeqCst));
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    let base = Instant::now();
+    assert!(session
+        .due_reopen_with(base + 5 * SEC, failing_open("unused"))
+        .is_none());
+    present.store(true, Ordering::SeqCst);
+    assert!(session
+        .due_reopen_with(base + 6 * SEC, failing_open("x"))
+        .is_some());
+}
+
+#[test]
+fn without_auto_reconnect_a_lost_port_stays_lost() {
+    let (_first, open) = open_shared(lost_read());
+    let mut session = session();
+    session.recovery.probe = Box::new(|_| true);
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    assert!(matches!(session.link(), Link::Lost { .. }));
+    assert!(session.recovery.wait.is_none());
+    let later = Instant::now() + 3600 * SEC;
+    assert!(session
+        .due_reopen_with(later, failing_open("unused"))
+        .is_none());
+    assert!(matches!(session.link(), Link::Lost { .. }));
+}
+
+#[test]
+fn switching_the_policy_moves_between_lost_and_waiting() {
+    let (_first, open) = open_shared(lost_read());
+    let mut session = session();
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    assert!(matches!(session.link(), Link::Lost { .. }));
+    let on = ReconnectPolicy {
+        enabled: true,
+        interval: SEC,
+    };
+    session.set_reconnect(on);
+    assert_eq!(session.reconnect_policy(), on);
+    assert!(matches!(
+        session.link(),
+        Link::Waiting {
+            reason: WaitReason::Lost(_),
+            ..
+        }
+    ));
+    session.set_reconnect(ReconnectPolicy::default());
+    assert!(matches!(session.link(), Link::Lost { .. }));
+    assert!(session.recovery.wait.is_none());
+}
+
+#[test]
+fn a_disconnect_cancels_waiting_and_a_running_retry() {
+    let (_first, open) = open_shared(lost_read());
+    let mut session = reconnecting(SEC);
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    session.disconnect();
+    assert!(matches!(session.link(), Link::Disconnected));
+    assert!(session
+        .due_reopen_with(Instant::now() + 60 * SEC, failing_open("x"))
+        .is_none());
+
+    let (_second, open) = open_shared(lost_read());
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    let (state, open) = open_shared(empty_state());
+    let pending = session
+        .due_reopen_with(Instant::now() + 60 * SEC, Box::new(open))
+        .unwrap();
+    session.disconnect();
+    let result = session.finish_connect(pending.open());
+    assert!(matches!(result, Err(OpenError::Cancelled)));
+    assert!(matches!(session.link(), Link::Disconnected));
+    assert!(lock(&state).closed, "the overtaken open is closed again");
+}
+
+#[test]
+fn release_closes_the_port_and_reopens_after_the_settle_time() {
+    let (state, open) = open_shared(empty_state());
+    let mut session = session();
+    let free = Arc::new(AtomicBool::new(true));
+    let probe = Arc::clone(&free);
+    session.recovery.probe = Box::new(move |_| probe.load(Ordering::SeqCst));
+    let _rx = session.connect_with(com3(), open).unwrap();
+    session.release(3 * SEC).unwrap();
+    assert!(matches!(
+        session.link(),
+        Link::Waiting {
+            reason: WaitReason::Released,
+            ..
+        }
+    ));
+    wait_until(|| lock(&state).closed);
+    assert!(matches!(
+        session.apply_input(Input::Bytes(b"x".to_vec())),
+        Err(SessionError::NotOpen)
+    ));
+
+    let base = Instant::now();
+    assert!(
+        session.due_reopen_with(base, failing_open("x")).is_none(),
+        "free just now"
+    );
+    free.store(false, Ordering::SeqCst);
+    assert!(session
+        .due_reopen_with(base + SEC, failing_open("x"))
+        .is_none());
+    free.store(true, Ordering::SeqCst);
+    // Free again from 1.5 s on: the settle time counts from there.
+    assert!(session
+        .due_reopen_with(base + SEC * 3 / 2, failing_open("x"))
+        .is_none());
+    assert!(
+        session
+            .due_reopen_with(base + 4 * SEC, failing_open("x"))
+            .is_none(),
+        "2.5 s free"
+    );
+    let (second, open) = open_shared(empty_state());
+    let pending = session
+        .due_reopen_with(base + SEC * 9 / 2, Box::new(open))
+        .expect("3 s free");
+    session.finish_connect(pending.open()).unwrap();
+    assert!(matches!(session.link(), Link::Open { .. }));
+    assert_eq!(lock(&second).opened_with.as_ref().unwrap().path, "COM3");
+}
+
+#[test]
+fn release_works_while_opening_or_lost_and_not_while_disconnected() {
+    let mut session = session();
+    assert_eq!(session.release(SEC), Err(SessionError::NotOpen));
+
+    let (state, open) = open_shared(empty_state());
+    let pending = begin_opening(&mut session, open);
+    session.release(SEC).unwrap();
+    assert!(matches!(
+        session.link(),
+        Link::Waiting {
+            reason: WaitReason::Released,
+            ..
+        }
+    ));
+    assert!(matches!(
+        session.finish_connect(pending.open()),
+        Err(OpenError::Cancelled)
+    ));
+    assert!(lock(&state).closed);
+    assert!(matches!(session.link(), Link::Waiting { .. }));
+
+    session.disconnect();
+    let (_first, open) = open_shared(lost_read());
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    lose_port(&mut session, &mut rx);
+    assert!(matches!(session.link(), Link::Lost { .. }));
+    session.release(SEC).unwrap();
+    assert!(matches!(
+        session.link(),
+        Link::Waiting {
+            reason: WaitReason::Released,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_port_thread_that_died_without_port_lost_is_treated_as_lost() {
+    for reconnect in [false, true] {
+        let (_state, open) = open_shared(PortState {
+            panic_read: true,
+            ..empty_state()
+        });
+        let mut session = if reconnect {
+            reconnecting(SEC)
+        } else {
+            session()
+        };
+        let mut rx = session.connect_with(com3(), open).unwrap();
+        wait_until(|| {
+            session.poll_events(&mut rx, 1024);
+            !matches!(session.link(), Link::Open { .. })
+        });
+        if reconnect {
+            assert!(matches!(session.link(), Link::Waiting { .. }));
+        } else {
+            assert!(matches!(session.link(), Link::Lost { .. }));
+        }
+        let note = session.note().expect("the loss is reported");
+        assert!(note.text.contains("ended unexpectedly"), "{note:?}");
+    }
+}
+
+#[test]
+fn poll_events_applies_data_and_keeps_a_healthy_port_open() {
+    let (_state, open) = open_shared(PortState {
+        reads: VecDeque::from([Ok(b"hi".to_vec())]),
+        ..empty_state()
+    });
+    let mut session = session();
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    wait_until(|| {
+        session.poll_events(&mut rx, 1024);
+        visible(&session) == "hi"
+    });
+    assert!(matches!(session.link(), Link::Open { .. }));
+}
+
+#[test]
+fn looking_for_a_closed_channel_never_loses_an_event() {
+    let (mut data_tx, data_rx) = futures_channel::mpsc::channel(4);
+    let (status_tx, status_rx) = futures_channel::mpsc::unbounded();
+    let mut rx = EventRx::new(serial::Channels {
+        data: data_rx,
+        status: status_rx,
+    });
+    assert!(!rx.is_closed(), "open and empty");
+    data_tx.try_send(IoEvent::Data(b"x".to_vec())).unwrap();
+    assert!(!rx.is_closed(), "open, one event queued");
+    drop(data_tx);
+    drop(status_tx);
+    assert!(!rx.is_closed(), "closed but the event is not delivered yet");
+    assert_eq!(rx.try_recv(), Some(IoEvent::Data(b"x".to_vec())));
+    assert!(rx.is_closed());
+    assert_eq!(rx.try_recv(), None);
+}
+
+#[test]
+fn a_port_that_takes_no_byte_for_the_write_timeout_loses_the_rest() {
+    let (state, open) = open_shared(PortState {
+        allow_write: false,
+        write_timeout: Duration::from_millis(60),
+        ..empty_state()
+    });
+    let mut session = session();
+    let mut rx = session.connect_with(com3(), open).unwrap();
+    session.apply_input(Input::Bytes(b"abc".to_vec())).unwrap();
+    pump_events(&mut session, &mut rx, |s| s.note().is_some());
+    let note = session.note().expect("the stalled write is reported");
+    assert!(note.text.contains("timed out"), "{note:?}");
+    assert!(note.text.contains("3 bytes"), "{note:?}");
+    // The port works again; the dropped bytes do not come back.
+    lock(&state).allow_write = true;
+    session.apply_input(Input::Bytes(b"x".to_vec())).unwrap();
+    assert_eq!(wait_written(&state, 1), b"x");
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(lock(&state).written, b"x");
+}
+
+#[test]
+fn close_releases_the_port_while_a_write_is_stuck() {
+    let (state, open) = open_shared(PortState {
+        allow_write: false,
+        ..empty_state()
+    });
+    let mut session = session();
+    let _rx = session.connect_with(com3(), open).unwrap();
+    session
+        .apply_input(Input::Bytes(vec![b'a'; 100_000]))
+        .unwrap();
+    thread::sleep(Duration::from_millis(30));
+    session.close();
+    assert!(lock(&state).closed, "the thread let go of the port");
+    assert!(lock(&state).written.is_empty());
+}
+
+fn write_gaps(state: &Arc<Mutex<PortState>>) -> Vec<Duration> {
+    let guard = lock(state);
+    guard
+        .writes
+        .windows(2)
+        .map(|pair| pair[1].0.duration_since(pair[0].0))
+        .collect()
+}
+
+#[test]
+fn a_paced_send_waits_the_character_delay_between_bytes() {
+    let (state, open) = open_shared(empty_state());
+    let mut session = session();
+    let _rx = session.connect_with(com3(), open).unwrap();
+    let delay = Duration::from_millis(40);
+    assert_eq!(
+        session.send_paced(b"abc".to_vec(), delay, Duration::ZERO),
+        Ok(3)
+    );
+    assert_eq!(wait_written(&state, 3), b"abc");
+    let sizes: Vec<usize> = lock(&state)
+        .writes
+        .iter()
+        .map(|(_, count)| *count)
+        .collect();
+    assert_eq!(sizes, [1, 1, 1]);
+    for gap in write_gaps(&state) {
+        assert!(gap >= delay, "{gap:?}");
+    }
+    wait_until(|| session.tx_bytes() == 3);
+}
+
+#[test]
+fn a_paced_send_waits_the_line_delay_after_each_newline() {
+    let cases = [
+        (TransmitNewline::Cr, &b"ab\rcd\r"[..], 3usize),
+        (TransmitNewline::Lf, &b"ab\ncd\n"[..], 3),
+        (TransmitNewline::CrLf, &b"a\r\nb\r\n"[..], 3),
+    ];
+    for (transmit, bytes, line) in cases {
+        let (state, open) = open_shared(empty_state());
+        let mut session = session();
+        session.set_newline(Newline {
+            receive: ReceiveNewline::Cr,
+            transmit,
+        });
+        let _rx = session.connect_with(com3(), open).unwrap();
+        let delay = Duration::from_millis(80);
+        session
+            .send_paced(bytes.to_vec(), Duration::ZERO, delay)
+            .unwrap();
+        assert_eq!(wait_written(&state, bytes.len()), bytes, "{transmit:?}");
+        let sizes: Vec<usize> = lock(&state)
+            .writes
+            .iter()
+            .map(|(_, count)| *count)
+            .collect();
+        assert_eq!(sizes, [line, line], "a line per step with {transmit:?}");
+        assert!(write_gaps(&state)[0] >= delay, "{transmit:?}");
+    }
+}
+
+#[test]
+fn text_typed_during_a_paced_send_stays_behind_it() {
+    let (state, open) = open_shared(empty_state());
+    let mut session = session();
+    let _rx = session.connect_with(com3(), open).unwrap();
+    session
+        .send_paced(b"ab".to_vec(), Duration::from_millis(40), Duration::ZERO)
+        .unwrap();
+    session.apply_input(Input::Bytes(b"Z".to_vec())).unwrap();
+    assert_eq!(wait_written(&state, 3), b"abZ");
+}
+
+#[test]
+fn cancel_and_disconnect_end_a_paced_send() {
+    for use_cancel in [true, false] {
+        let (state, open) = open_shared(empty_state());
+        let mut session = session();
+        let _rx = session.connect_with(com3(), open).unwrap();
+        session
+            .send_paced(
+                b"abcdefgh".to_vec(),
+                Duration::from_millis(60),
+                Duration::ZERO,
+            )
+            .unwrap();
+        wait_written(&state, 1);
+        if use_cancel {
+            session.apply_input(Input::Cancel).unwrap();
+        } else {
+            session.disconnect();
+        }
+        thread::sleep(Duration::from_millis(100));
+        let seen = lock(&state).written.len();
+        assert!(seen < 8, "cancel: {use_cancel}, sent {seen}");
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            lock(&state).written.len(),
+            seen,
+            "nothing more after the end"
+        );
+        assert!(lock(&state).written.starts_with(b"a"));
+    }
+}
+
+#[test]
+fn a_paced_send_without_delays_is_a_plain_write_and_needs_an_open_port() {
+    let mut session = session();
+    assert_eq!(
+        session.send_paced(b"x".to_vec(), SEC, SEC),
+        Err(SessionError::NotOpen)
+    );
+    let (state, open) = open_shared(empty_state());
+    let _rx = session.connect_with(com3(), open).unwrap();
+    assert_eq!(session.send_paced(Vec::new(), SEC, SEC), Ok(0));
+    assert_eq!(
+        session.send_paced(b"hello".to_vec(), Duration::ZERO, Duration::ZERO),
+        Ok(5)
+    );
+    assert_eq!(wait_written(&state, 5), b"hello");
+    let too_big = vec![0u8; serial::MAX_PENDING + 1];
+    assert!(matches!(
+        session.send_paced(too_big, SEC, SEC),
+        Err(SessionError::TooLarge { .. })
+    ));
+}
+
+/// A port thread that is slow to read drains its command channel only a few
+/// commands at a time.
+fn slow_port() -> PortState {
+    PortState {
+        read_delay: Duration::from_millis(50),
+        ..empty_state()
+    }
+}
+
+#[test]
+fn a_full_command_queue_holds_input_back_instead_of_dropping_it() {
+    let (state, open) = open_shared(slow_port());
+    let mut session = session();
+    let _rx = session.connect_with(com3(), open).unwrap();
+    for byte in 0..100u8 {
+        session.apply_input(Input::Bytes(vec![byte])).unwrap();
+    }
+    let held = session.worker.as_ref().unwrap().backlog_bytes();
+    assert!(held > 0, "more than the channel holds was queued");
+    // A terminal reply joins the backlog in order, too.
+    session.apply_rx(b"\x1b[5n");
+    assert!(session.note().is_none(), "{:?}", session.note());
+    let mut expected: Vec<u8> = (0..100u8).collect();
+    expected.extend_from_slice(b"\x1b[0n");
+    wait_until(|| {
+        session.tick();
+        lock(&state).written.len() == expected.len()
+    });
+    assert_eq!(lock(&state).written, expected);
+}
+
+#[test]
+fn input_is_refused_only_when_the_backlog_itself_is_full() {
+    let (_state, open) = open_shared(PortState {
+        read_delay: Duration::from_millis(100),
+        ..empty_state()
+    });
+    let mut session = session();
+    let _rx = session.connect_with(com3(), open).unwrap();
+    let mut accepted = 0;
+    let mut refused = Vec::new();
+    for byte in 0..400u16 {
+        match session.apply_input(Input::Bytes(vec![byte as u8])) {
+            Ok(()) => accepted += 1,
+            Err(error) => refused.push(error),
+        }
+    }
+    assert!(
+        accepted >= 288,
+        "channel (32) plus backlog (256), got {accepted}"
+    );
+    assert!(!refused.is_empty());
+    assert!(refused.iter().all(|error| *error == SessionError::Busy));
+    session.close();
+}
+
+#[test]
+fn replies_of_a_screen_operation_are_sent_and_notes_shown() {
+    let (state, open) = open_shared(empty_state());
+    let mut session = session();
+    session.route_outcome(vec!["quiet".into()], vec![b"x".to_vec()], true);
+    assert!(session.note().is_some_and(|note| note.text == "quiet"));
+    session.clear_note();
+    // No port: a reply is dropped silently when the caller says nobody is
+    // there to answer, and reported otherwise.
+    session.route_outcome(Vec::new(), vec![b"x".to_vec()], true);
+    assert!(session.note().is_none());
+    session.route_outcome(Vec::new(), vec![b"x".to_vec()], false);
+    assert!(session.note().is_some());
+    let _rx = session.connect_with(com3(), open).unwrap();
+    session.route_outcome(Vec::new(), vec![b"\x1b[0n".to_vec()], true);
+    assert_eq!(wait_written(&state, 4), b"\x1b[0n");
+}
+
+// ---------------------------------------------------------------------------
+// Keys, mouse, focus and device events.
+
+fn key_config() -> SessionConfig {
+    SessionConfig {
+        newline: Newline {
+            receive: ReceiveNewline::Cr,
+            transmit: TransmitNewline::Cr,
+        },
+        ..SessionConfig::default()
+    }
+}
+
+/// Open a port, let the screen see `setup`, send `inputs`, and expect
+/// exactly `expected` on the wire.
+fn assert_sent(config: SessionConfig, setup: &[u8], inputs: Vec<Input>, expected: &[u8]) {
+    let (state, open) = open_shared(empty_state());
+    let mut session = Session::new(config);
+    let _rx = session.connect_with(SerialParams::default(), open).unwrap();
+    session.apply_rx(setup);
+    for input in inputs {
+        session.apply_input(input).unwrap();
+    }
+    assert_eq!(wait_written(&state, expected.len()), expected);
+}
+
+fn keys(keys: impl IntoIterator<Item = KeyInput>) -> Vec<Input> {
+    keys.into_iter().map(Input::Key).collect()
+}
+
+fn mods(shift: bool, alt: bool, ctrl: bool) -> Modifiers {
+    Modifiers { shift, alt, ctrl }
+}
+
+const NO_MODS: Modifiers = Modifiers {
+    shift: false,
+    alt: false,
+    ctrl: false,
+};
+
+#[test]
+fn editing_and_function_keys_use_xterm_sequences() {
+    let table: Vec<(KeyInput, &[u8])> = vec![
+        (KeyInput::BackTab, b"\x1b[Z"),
+        (KeyInput::Insert, b"\x1b[2~"),
+        (KeyInput::Delete, b"\x1b[3~"),
+        (KeyInput::PageUp, b"\x1b[5~"),
+        (KeyInput::PageDown, b"\x1b[6~"),
+        (KeyInput::Function(1), b"\x1bOP"),
+        (KeyInput::Function(4), b"\x1bOS"),
+        (KeyInput::Function(5), b"\x1b[15~"),
+        (KeyInput::Function(10), b"\x1b[21~"),
+        (KeyInput::Function(12), b"\x1b[24~"),
+        (KeyInput::Function(13), b"\x1b[25~"),
+        (KeyInput::Function(14), b"\x1b[26~"),
+        (KeyInput::Function(15), b"\x1b[28~"),
+        (KeyInput::Function(16), b"\x1b[29~"),
+        (KeyInput::Function(17), b"\x1b[31~"),
+        (KeyInput::Function(18), b"\x1b[32~"),
+        (KeyInput::Function(19), b"\x1b[33~"),
+        (KeyInput::Function(20), b"\x1b[34~"),
+    ];
+    let (inputs, expected): (Vec<_>, Vec<_>) = table.into_iter().unzip();
+    assert_sent(key_config(), b"", keys(inputs), &expected.concat());
+}
+
+#[test]
+fn keys_without_a_sequence_send_nothing() {
+    let (state, open) = open_shared(empty_state());
+    let mut session = Session::new(key_config());
+    let _rx = session.connect_with(SerialParams::default(), open).unwrap();
+    for key in [KeyInput::Function(0), KeyInput::Function(21)] {
+        session.apply_input(Input::Key(key)).unwrap();
+    }
+    session.apply_input(Input::Bytes(b"!".to_vec())).unwrap();
+    assert_eq!(wait_written(&state, 1), b"!");
+}
+
+#[test]
+fn modifiers_use_the_xterm_csi_parameter() {
+    let table: Vec<(KeyInput, &[u8])> = vec![
+        (
+            KeyInput::Arrow(Direction::Up).with_mods(mods(true, false, false)),
+            b"\x1b[1;2A",
+        ),
+        (
+            KeyInput::Arrow(Direction::Right).with_mods(mods(false, false, true)),
+            b"\x1b[1;5C",
+        ),
+        (
+            KeyInput::Arrow(Direction::Left).with_mods(mods(false, true, false)),
+            b"\x1b[1;3D",
+        ),
+        (
+            KeyInput::Home.with_mods(mods(true, true, true)),
+            b"\x1b[1;8H",
+        ),
+        (
+            KeyInput::End.with_mods(mods(false, false, true)),
+            b"\x1b[1;5F",
+        ),
+        (
+            KeyInput::Insert.with_mods(mods(true, false, false)),
+            b"\x1b[2;2~",
+        ),
+        (
+            KeyInput::Delete.with_mods(mods(false, false, true)),
+            b"\x1b[3;5~",
+        ),
+        (
+            KeyInput::PageUp.with_mods(mods(false, true, false)),
+            b"\x1b[5;3~",
+        ),
+        (
+            KeyInput::PageDown.with_mods(mods(false, true, true)),
+            b"\x1b[6;7~",
+        ),
+        (
+            KeyInput::Function(1).with_mods(mods(true, false, false)),
+            b"\x1b[1;2P",
+        ),
+        (
+            KeyInput::Function(4).with_mods(mods(false, false, true)),
+            b"\x1b[1;5S",
+        ),
+        (
+            KeyInput::Function(5).with_mods(mods(false, false, true)),
+            b"\x1b[15;5~",
+        ),
+        (
+            KeyInput::Function(12).with_mods(mods(true, false, false)),
+            b"\x1b[24;2~",
+        ),
+        (
+            KeyInput::Function(20).with_mods(mods(true, false, false)),
+            b"\x1b[34;2~",
+        ),
+    ];
+    let (inputs, expected): (Vec<_>, Vec<_>) = table.into_iter().unzip();
+    assert_sent(key_config(), b"", keys(inputs), &expected.concat());
+}
+
+#[test]
+fn modified_cursor_keys_ignore_application_cursor_mode() {
+    let inputs = keys([
+        KeyInput::Arrow(Direction::Up).with_mods(mods(false, false, true)),
+        KeyInput::Arrow(Direction::Up),
+    ]);
+    assert_sent(key_config(), b"\x1b[?1h", inputs, b"\x1b[1;5A\x1bOA");
+}
+
+#[test]
+fn no_modifier_leaves_the_key_alone() {
+    assert_eq!(KeyInput::Home.with_mods(NO_MODS), KeyInput::Home);
+    let nested = KeyInput::Arrow(Direction::Down)
+        .with_mods(mods(true, false, false))
+        .with_mods(mods(false, false, true));
+    assert_sent(key_config(), b"", keys([nested]), b"\x1b[1;6B");
+}
+
+#[test]
+fn alt_puts_an_escape_in_front_of_any_key() {
+    let table: Vec<(KeyInput, &[u8])> = vec![
+        (KeyInput::Alt('x'), b"\x1bx"),
+        (
+            KeyInput::Char('x').with_mods(mods(false, true, false)),
+            b"\x1bx",
+        ),
+        (
+            KeyInput::Enter.with_mods(mods(false, true, false)),
+            b"\x1b\r",
+        ),
+        (KeyInput::Tab.with_mods(mods(false, true, false)), b"\x1b\t"),
+        (
+            KeyInput::Escape.with_mods(mods(false, true, false)),
+            b"\x1b\x1b",
+        ),
+        (
+            KeyInput::Backspace.with_mods(mods(false, true, false)),
+            b"\x1b\x08",
+        ),
+        (
+            KeyInput::Char('c').with_mods(mods(false, true, true)),
+            b"\x1b\x03",
+        ),
+        (
+            KeyInput::Ctrl('c').with_mods(mods(false, true, false)),
+            b"\x1b\x03",
+        ),
+        (KeyInput::Tab.with_mods(mods(true, false, false)), b"\x1b[Z"),
+    ];
+    let (inputs, expected): (Vec<_>, Vec<_>) = table.into_iter().unzip();
+    assert_sent(key_config(), b"", keys(inputs), &expected.concat());
+}
+
+#[test]
+fn ctrl_on_a_character_sends_its_control_code() {
+    let inputs = keys([KeyInput::Char('a').with_mods(mods(false, false, true))]);
+    assert_sent(key_config(), b"", inputs, &[0x01]);
+    let (_state, open) = open_shared(empty_state());
+    let mut session = Session::new(key_config());
+    let _rx = session.connect_with(SerialParams::default(), open).unwrap();
+    let error = session
+        .apply_input(Input::Key(
+            KeyInput::Char('é').with_mods(mods(false, false, true)),
+        ))
+        .unwrap_err();
+    assert_eq!(error, SessionError::NoControlCode { ch: 'é' });
+}
+
+#[test]
+fn alt_character_uses_the_session_encoding() {
+    let config = SessionConfig {
+        encoding: SessionEncoding::ShiftJis,
+        ..key_config()
+    };
+    assert_sent(config, b"", keys([KeyInput::Alt('あ')]), b"\x1b\x82\xA0");
+}
+
+#[test]
+fn home_and_end_follow_application_cursor_mode() {
+    let inputs = || keys([KeyInput::Home, KeyInput::End]);
+    assert_sent(key_config(), b"", inputs(), b"\x1b[H\x1b[F");
+    assert_sent(key_config(), b"\x1b[?1h", inputs(), b"\x1bOH\x1bOF");
+}
+
+#[test]
+fn the_keypad_sends_characters_until_the_application_keypad_mode() {
+    let pad = [
+        KeypadKey::Digit(0),
+        KeypadKey::Digit(5),
+        KeypadKey::Digit(9),
+        KeypadKey::Decimal,
+        KeypadKey::Plus,
+        KeypadKey::Minus,
+        KeypadKey::Multiply,
+        KeypadKey::Divide,
+        KeypadKey::Enter,
+        KeypadKey::Digit(10),
+    ];
+    let inputs = || keys(pad.map(KeyInput::Keypad));
+    assert_sent(key_config(), b"", inputs(), b"059.+-*/\r");
+    assert_sent(
+        key_config(),
+        b"\x1b=",
+        inputs(),
+        b"\x1bOp\x1bOu\x1bOy\x1bOn\x1bOk\x1bOm\x1bOj\x1bOo\x1bOM",
+    );
+    // DECKPNM puts the characters back.
+    assert_sent(key_config(), b"\x1b=\x1b>", inputs(), b"059.+-*/\r");
+}
+
+#[test]
+fn backspace_follows_the_setting() {
+    let backspace = |key| SessionConfig {
+        backspace: key,
+        ..key_config()
+    };
+    let inputs = || {
+        keys([
+            KeyInput::Backspace,
+            KeyInput::Backspace.with_mods(mods(false, true, false)),
+        ])
+    };
+    assert_sent(key_config(), b"", inputs(), b"\x08\x1b\x08");
+    assert_sent(backspace(BackspaceKey::Bs), b"", inputs(), b"\x08\x1b\x08");
+    assert_sent(backspace(BackspaceKey::Del), b"", inputs(), b"\x7f\x1b\x7f");
+}
+
+fn mouse(kind: MouseKind, column: usize, row: usize) -> MouseReport {
+    MouseReport {
+        kind,
+        column,
+        row,
+        shift: false,
+        alt: false,
+        ctrl: false,
+    }
+}
+
+fn modes(mouse: crate::screen::MouseMode, encoding: crate::screen::MouseEncoding) -> TermModes {
+    TermModes {
+        mouse,
+        mouse_encoding: encoding,
+        ..TermModes::default()
+    }
+}
+
+#[test]
+fn sgr_mouse_reports_carry_the_button_modifiers_and_release() {
+    use crate::screen::{MouseEncoding::Sgr, MouseMode::AnyEvent};
+    let any = modes(AnyEvent, Sgr);
+    let encode = |report| encode_mouse(report, &any).map(|bytes| String::from_utf8(bytes).unwrap());
+    let left = MouseButton::Left;
+    assert_eq!(
+        encode(mouse(MouseKind::Press(left), 0, 0)).as_deref(),
+        Some("\x1b[<0;1;1M")
+    );
+    assert_eq!(
+        encode(mouse(MouseKind::Release(left), 9, 4)).as_deref(),
+        Some("\x1b[<0;10;5m")
+    );
+    assert_eq!(
+        encode(mouse(MouseKind::Press(MouseButton::Middle), 1, 1)).as_deref(),
+        Some("\x1b[<1;2;2M")
+    );
+    assert_eq!(
+        encode(mouse(MouseKind::Release(MouseButton::Right), 1, 1)).as_deref(),
+        Some("\x1b[<2;2;2m")
+    );
+    let all_mods = MouseReport {
+        shift: true,
+        alt: true,
+        ctrl: true,
+        ..mouse(MouseKind::Press(MouseButton::Right), 0, 0)
+    };
+    assert_eq!(encode(all_mods).as_deref(), Some("\x1b[<30;1;1M"));
+    assert_eq!(
+        encode(mouse(MouseKind::Drag(left), 2, 3)).as_deref(),
+        Some("\x1b[<32;3;4M")
+    );
+    assert_eq!(
+        encode(mouse(MouseKind::Move, 2, 3)).as_deref(),
+        Some("\x1b[<35;3;4M")
+    );
+    assert_eq!(
+        encode(mouse(MouseKind::WheelUp, 0, 0)).as_deref(),
+        Some("\x1b[<64;1;1M")
+    );
+    assert_eq!(
+        encode(mouse(MouseKind::WheelDown, 0, 0)).as_deref(),
+        Some("\x1b[<65;1;1M")
+    );
+    // SGR has no position limit.
+    assert_eq!(
+        encode(mouse(MouseKind::Press(left), 4999, 2999)).as_deref(),
+        Some("\x1b[<0;5000;3000M")
+    );
+}
+
+#[test]
+fn default_mouse_reports_are_three_bytes_and_stop_at_223() {
+    use crate::screen::{MouseEncoding, MouseMode::Normal};
+    let normal = modes(Normal, MouseEncoding::Default);
+    let left = MouseButton::Left;
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::Press(left), 0, 0), &normal),
+        Some(vec![0x1B, b'[', b'M', 32, 33, 33])
+    );
+    // A release cannot name its button.
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::Release(MouseButton::Right), 4, 6), &normal),
+        Some(vec![0x1B, b'[', b'M', 32 + 3, 32 + 5, 32 + 7])
+    );
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::WheelDown, 0, 0), &normal),
+        Some(vec![0x1B, b'[', b'M', 32 + 65, 33, 33])
+    );
+    let ctrl_right = MouseReport {
+        ctrl: true,
+        alt: true,
+        ..mouse(MouseKind::Press(MouseButton::Right), 0, 0)
+    };
+    assert_eq!(
+        encode_mouse(ctrl_right, &normal),
+        Some(vec![0x1B, b'[', b'M', 32 + 2 + 8 + 16, 33, 33])
+    );
+    // Column 222 is position 223 (byte 255), the last one that fits.
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::Press(left), 222, 222), &normal),
+        Some(vec![0x1B, b'[', b'M', 32, 255, 255])
+    );
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::Press(left), 223, 0), &normal),
+        None
+    );
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::Press(left), 0, 223), &normal),
+        None
+    );
+}
+
+#[test]
+fn utf8_mouse_reports_reach_position_2015() {
+    use crate::screen::{MouseEncoding::Utf8, MouseMode::Normal};
+    let utf8 = modes(Normal, Utf8);
+    let left = MouseButton::Left;
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::Press(left), 0, 0), &utf8),
+        Some(vec![0x1B, b'[', b'M', 32, 33, 33])
+    );
+    // Position 223 is U+00FF, two bytes; position 2015 is U+07FF.
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::Press(left), 222, 2014), &utf8),
+        Some(vec![0x1B, b'[', b'M', 32, 0xC3, 0xBF, 0xDF, 0xBF])
+    );
+    assert_eq!(
+        encode_mouse(mouse(MouseKind::Press(left), 2015, 0), &utf8),
+        None
+    );
+}
+
+#[test]
+fn the_mouse_mode_decides_which_events_are_reported() {
+    use crate::screen::MouseEncoding::Sgr;
+    use crate::screen::MouseMode::{AnyEvent, ButtonEvent, Normal, Off, X10};
+    let left = MouseButton::Left;
+    let kinds = [
+        MouseKind::Press(left),
+        MouseKind::Release(left),
+        MouseKind::Drag(left),
+        MouseKind::Move,
+        MouseKind::WheelUp,
+    ];
+    let reported =
+        |mode| kinds.map(|kind| encode_mouse(mouse(kind, 0, 0), &modes(mode, Sgr)).is_some());
+    assert_eq!(reported(Off), [false; 5]);
+    assert_eq!(reported(X10), [true, false, false, false, false]);
+    assert_eq!(reported(Normal), [true, true, false, false, true]);
+    assert_eq!(reported(ButtonEvent), [true, true, true, false, true]);
+    assert_eq!(reported(AnyEvent), [true; 5]);
+    // X10 reports a press without its modifiers.
+    let ctrl = MouseReport {
+        ctrl: true,
+        ..mouse(MouseKind::Press(left), 0, 0)
+    };
+    assert_eq!(
+        encode_mouse(ctrl, &modes(X10, crate::screen::MouseEncoding::Default)),
+        Some(vec![0x1B, b'[', b'M', 32, 33, 33])
+    );
+}
+
+#[test]
+fn mouse_input_is_sent_only_when_the_application_asked() {
+    let click = Input::Mouse(mouse(MouseKind::Press(MouseButton::Left), 2, 1));
+    let marker = Input::Bytes(b"!".to_vec());
+    assert_sent(key_config(), b"", vec![click.clone(), marker.clone()], b"!");
+    assert_sent(
+        key_config(),
+        b"\x1b[?1000h\x1b[?1006h",
+        vec![click.clone(), marker.clone()],
+        b"\x1b[<0;3;2M!",
+    );
+    assert_sent(
+        key_config(),
+        b"\x1b[?1000h",
+        vec![click.clone()],
+        &[0x1B, b'[', b'M', 32, 35, 34],
+    );
+    // Turning the mode off again stops the reports.
+    assert_sent(
+        key_config(),
+        b"\x1b[?1000h\x1b[?1000l",
+        vec![click, marker],
+        b"!",
+    );
+}
+
+#[test]
+fn mouse_and_focus_input_without_an_open_port_is_ignored() {
+    let mut session = Session::new(key_config());
+    session.apply_rx(b"\x1b[?1000h\x1b[?1004h");
+    assert!(session
+        .apply_input(Input::Mouse(mouse(MouseKind::WheelUp, 0, 0)))
+        .is_ok());
+    assert!(session.apply_input(Input::Focus(true)).is_ok());
+}
+
+#[test]
+fn focus_reports_follow_mode_1004() {
+    assert_eq!(focus_report(true), b"\x1b[I");
+    assert_eq!(focus_report(false), b"\x1b[O");
+    let focus = vec![
+        Input::Focus(true),
+        Input::Focus(false),
+        Input::Bytes(b"!".to_vec()),
+    ];
+    assert_sent(key_config(), b"", focus.clone(), b"!");
+    assert_sent(
+        key_config(),
+        b"\x1b[?1004h",
+        focus.clone(),
+        b"\x1b[I\x1b[O!",
+    );
+    assert_sent(key_config(), b"\x1b[?1004h\x1b[?1004l", focus, b"!");
+}
+
+#[test]
+fn session_modes_report_the_screen_modes() {
+    let mut session = Session::new(key_config());
+    assert_eq!(session.modes(), TermModes::default());
+    session.apply_rx(b"\x1b[?1h\x1b=\x1b[?1004h\x1b[?2004h\x1b[?1002h\x1b[?1006h");
+    let modes = session.modes();
+    assert!(modes.app_cursor && modes.app_keypad && modes.focus_reporting);
+    assert!(modes.bracketed_paste);
+    assert_eq!(modes.mouse, crate::screen::MouseMode::ButtonEvent);
+    assert_eq!(modes.mouse_encoding, crate::screen::MouseEncoding::Sgr);
+}
+
+#[test]
+fn device_events_are_taken_once() {
+    let mut session = Session::new(key_config());
+    assert!(session.take_device_events().is_empty());
+    session.apply_rx(b"\x1b]2;boot\x07\x07\x1b]52;c;aGk=\x07");
+    assert_eq!(
+        session.take_device_events(),
+        DeviceEvents {
+            title: Some(Some("boot".to_string())),
+            bell: true,
+            clipboard: Some("hi".to_string()),
+        }
+    );
+    assert!(session.take_device_events().is_empty());
+    // A later title replaces an earlier one that was not taken.
+    session.apply_rx(b"\x1b]2;one\x07\x1b]2;two\x07");
+    assert_eq!(
+        session.take_device_events().title,
+        Some(Some("two".to_string()))
+    );
+}
+
+#[test]
+fn a_color_query_is_answered_on_the_wire() {
+    let (state, open) = open_shared(empty_state());
+    let config = SessionConfig {
+        palette: crate::theme::default_palette(),
+        ..key_config()
+    };
+    let mut session = Session::new(config);
+    let _rx = session.connect_with(SerialParams::default(), open).unwrap();
+    session.apply_rx(b"\x1b]11;rgb:12/34/56\x07\x1b]11;?\x07");
+    assert_eq!(
+        wait_written(&state, 24),
+        b"\x1b]11;rgb:1212/3434/5656\x07".to_vec()
+    );
 }

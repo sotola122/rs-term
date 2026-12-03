@@ -13,9 +13,10 @@ mod theme;
 
 pub use codec::{Newline, ReceiveNewline, SessionEncoding, TransmitNewline};
 pub use config::{
-    load_settings_file, load_settings_str, log_dir_from_env, resolve_log_dir, settings_path,
-    settings_path_from_env, windows_log_dir, windows_settings_path, DirEnv, LogSettings, OsKind,
-    SerialSettings, Settings, TerminalSettings,
+    load_settings_file, load_settings_str, log_dir_from_env, parse_receive_newline,
+    parse_transmit_newline, resolve_log_dir, settings_path, settings_path_from_env,
+    windows_log_dir, windows_settings_path, BackspaceKey, ControlSettings, DirEnv, LogSettings,
+    OsKind, SendSettings, SerialSettings, Settings, TerminalSettings, TransferSettings,
 };
 pub use theme::{
     canonical_theme_name, contrast_ratio, default_palette, palette_by_name, theme_list,
@@ -28,14 +29,17 @@ pub use log::{
     LogSession, LogTarget, Rotate, Timestamp,
 };
 pub use screen::{
-    ambiguous_wide_auto, AmbiguousWidth, AnsiName, CellColor, CellFlags, ConsoleEnv, Rgb,
-    ScreenCell, ScreenCursor, ScreenSnapshot,
+    ambiguous_wide_auto, AmbiguousWidth, AnsiName, CellColor, CellFlags, ConsoleEnv, CursorKind,
+    DeviceEvents, MouseEncoding, MouseMode, Rgb, ScreenCell, ScreenCursor, ScreenSnapshot,
+    TermModes,
 };
 pub use serial::{
-    list_ports, parse_switch, DataBits, Flow, Parity, PortInfo, PortKind, SerialParams, StopBits,
-    UsbIdentity, MAX_PENDING, READ_TIMEOUT,
+    list_ports, parse_switch, port_in_use_by_other, DataBits, Flow, InUse, Parity, PortInfo,
+    PortKind, SerialParams, StopBits, UsbIdentity, MAX_PENDING, READ_TIMEOUT, WRITE_TIMEOUT,
 };
 pub use session::{
-    encode_key, line_to_viewport, viewport_to_line, Direction, EventRx, Input, IoEvent, KeyInput,
-    Link, Message, OpenedPort, PendingOpen, ScreenConfig, Session, SessionConfig, Severity,
+    encode_key, encode_mouse, focus_report, line_to_viewport, viewport_to_line, Direction, EventRx,
+    Input, IoEvent, KeyInput, KeypadKey, Link, Message, Modifiers, MouseButton, MouseKind,
+    MouseReport, OpenedPort, PendingOpen, ReconnectPolicy, ScreenConfig, Session, SessionConfig,
+    Severity, WaitReason,
 };

@@ -19,6 +19,10 @@ One process is one serial session. There are no built-in panes or tabs: run seve
 - Send a string or a file.
 - Send a break.
 - Change baud rate and encoding on the fly.
+- Reconnects by itself when the link is lost, and can release the port to another program and take it back.
+- Local echo and newline conversion that can be changed on the fly; Backspace sends `0x08` or `0x7F`.
+- XMODEM / YMODEM / ZMODEM file transfer, macro files, scrollback search and a control endpoint for scripts.
+- Saves the settings in effect with one key.
 - No dropped bytes under bursts: the port reader hands data over a bounded channel and blocks (backpressure) instead of discarding chunks.
 - The terminal is restored on exit and on panic.
 
@@ -111,11 +115,25 @@ Defaults come from the built-in values or from `settings.toml` (see [Configurati
 | `--flow <F>` | `none`, `xonxoff`, `rtscts` | `none` | Flow control |
 | `--dtr <on\|off>` | `on`, `off` | `off` | DTR level after the port is opened |
 | `--rts <on\|off>` | `on`, `off` | `off` | RTS level after the port is opened. Ignored with `--flow rtscts`, where the driver owns RTS |
+| `--reconnect <on\|off>` | `on`, `off` | `on` | Reopen the port by itself after the link is lost |
 | `-e`, `--encoding <E>` | `sjis`, `utf8` | `sjis` (Shift_JIS) | Session encoding |
+| `--local-echo <on\|off>` | `on`, `off` | `off` | Show typed characters locally |
+| `--newline-rx <N>` | `auto`, `cr`, `crlf`, `lf` | `auto` | How line endings from the device are read (see [Newlines](#newlines)) |
+| `--newline-tx <N>` | `cr`, `crlf`, `lf` | `cr` | What Enter transmits |
+| `--backspace <K>` | `bs`, `del` | `bs` | Byte sent by Backspace: `0x08` or `0x7F` |
+| `--scrollback <N>` | 0 to 100000 | 10000 | Lines of scrollback |
+| `--title <TEXT>` | template; empty leaves the title alone | `rs-term {port}` | Pane title template (variables `{port}`, `{baud}`, `{frame}`, `{encoding}`, `{state}`, `{device_title}`) |
+| `--config <PATH>` | file path | the default settings path | Load this settings file instead of the default one |
 | `--log <PATH>` | file path | none | Start a text log to this file at startup |
+| `--log-binary <PATH>` | file path | none | Start a binary log to this file at startup; cannot be combined with `--log` |
+| `--log-timestamp <on\|off>` | `on`, `off` | `off` | Put the time at the start of every logged line |
+| `--log-append <on\|off>` | `on`, `off` | `off` | Add to an existing log file instead of replacing it |
+| `--control <NAME>` | name | none | Open a control endpoint with this name |
+| `--macro <PATH>` | file path | none | Run this macro file once the connect has started |
 | `--prefix <KEY>` | `ctrl-<letter>`, `ctrl-\`, `ctrl-]` | `ctrl-a` | Prefix key (see below) |
 | `--ambiguous-width <W>` | `1`, `2`, `auto` | `auto` | Cells taken by ambiguous-width characters (see [Platform notes](#platform-notes)) |
 | `--theme <NAME>` | see [Themes](#themes) | `dark` | Color theme |
+| `-V`, `--version` | | | Print the version and exit |
 | `-h`, `--help` | | | Print help and exit |
 
 Values may be given as `--baud 9600`, `--baud=9600` or `-b9600`. `ctrl+a`, `c-a` and `^a` are also accepted spellings of a prefix. Only Ctrl plus a letter, Ctrl+`\` and Ctrl+`]` can be a prefix; other Ctrl combinations cannot be told apart by terminals (for example Ctrl+[ is Esc).
@@ -131,15 +149,24 @@ The default prefix is Ctrl+A (change it with `--prefix`). Press the prefix, then
 | `c` | Connect |
 | `d` | Disconnect |
 | `r` | Reconnect |
+| `h` | Release: hand the port to another program; reopen it when it is free |
 | `b` | Break: send a break (250 ms) |
 | `l` | Log: start a text log (prompts for a path) |
+| `B` | Binary log: start a binary log (prompts for a path) |
 | `L` | Stop log |
 | `s` | Send: send a string |
 | `f` | File: send a file |
+| `x` | Transfer: send or receive a file with XMODEM, YMODEM or ZMODEM |
+| `m` | Macro: run a macro file |
 | `u` | Baud: change the baud rate |
 | `e` | Encoding: change the encoding (`sjis` or `utf8`) |
+| `E` | Local echo: turn it on or off |
+| `n` | RX newline: cycle `auto`, `cr`, `crlf`, `lf` |
+| `N` | TX newline: cycle `cr`, `crlf`, `lf` |
 | `p` | Paste: paste the OS clipboard (Shift+Insert does the same without the prefix) |
 | `t` | Theme: open the theme list (Up/Down preview a theme, Enter keeps it, Esc cancels) |
+| `W` | Save: write the settings in effect to `settings.toml` |
+| `/` | Search: search the scrollback |
 | `?` | Help: show the help overlay |
 | `q` | Quit |
 | `Esc` | Cancel: leave the prefix state |
@@ -153,6 +180,12 @@ Notes:
 - Selection: drag with the mouse. The selection is copied with OSC 52, and also to the OS clipboard when it can be opened.
 - Paste: a bracketed paste from the host terminal is sent to the port as text; prefix then `p`, or Shift+Insert, pastes the OS clipboard. Ctrl+V is not a paste key: it is sent to the port as `0x16`. After any paste the status line shows `Pasted N bytes`, the number of bytes queued for the port in the session encoding (including the newline conversion and, when the device enabled bracketed paste, its markers).
 - A log cannot be started while one is running; stop it first with `L`.
+- Local echo and newlines: prefix then `E` turns local echo on or off. Prefix then `n` steps the receive newline through `auto`, `cr`, `crlf`, `lf`; prefix then `N` steps the transmit newline through `cr`, `crlf`, `lf`. The status line shows the new value. These changes are not saved unless you press prefix then `W`.
+- Release: prefix then `h` closes the port so another program can use it, and reopens it once it is free again (after `serial.release_settle_ms`).
+- Transfer: prefix then `x` sends or receives a file with XMODEM, YMODEM or ZMODEM. Received files go to `transfer.directory`.
+- Macro: prefix then `m` asks for a macro file and runs it; `--macro PATH` runs one at startup.
+- Search: prefix then `/` searches the scrollback.
+- Save: prefix then `W` saves the settings in effect to the settings file.
 
 ## Status line
 
@@ -169,7 +202,7 @@ The bottom row shows, from left to right:
 | `RX n` / `TX n` | Right-aligned: bytes received / sent |
 | message | Just left of the log state and the counters. Info is plain text and disappears after about 3 seconds; warnings are prefixed `WARN ` (yellow) and errors `ERR ` (red) and stay until replaced. Text that does not fit is cut with `...`, or dropped if there is no room |
 
-The link symbol, port, frame and encoding are never cut. If they and the log state and counters do not fit together, the log state and counters are dropped. While the prefix is armed, the right side lists the commands (`c connect  d disconnect  ... Esc cancel`) instead, or only their keys (`c d r b l L s f u e p t ? q Esc`) when the full list does not fit. If even the keys do not fit beside the left items, the left side shrinks to the link symbol and `PREFIX` and the list gets the rest of the row.
+The link symbol, port, frame and encoding are never cut. If they and the log state and counters do not fit together, the log state and counters are dropped. While the prefix is armed, the right side lists the commands (`c connect  d disconnect  ... Esc cancel`) instead, or only their keys (`c d r h b l B L s f x m u e E n N p t W / ? q Esc`) when the full list does not fit. If even the keys do not fit beside the left items, the left side shrinks to the link symbol and `PREFIX` and the list gets the rest of the row.
 
 ## Configuration
 
@@ -187,7 +220,8 @@ Behavior:
 - Every table and key is optional. A key you omit takes its built-in default, so an empty file is valid and a file may contain only the keys you want to change.
 - Otherwise the schema is strict. A `schema` other than `1`, an unknown key, a syntax error, or an out-of-range number rejects the whole file.
 - An unknown `terminal.palette` rejects the file too; the error lists the valid theme names.
-- Legacy keys from older versions are accepted and silently ignored (no message): `serial.reconnect`, `serial.reopen_on_start`, `terminal.font_family`, `terminal.font_size_px`, `terminal.font_fallbacks`, and the whole `[ui]` and `[layout]` tables (any contents).
+- Legacy keys from older versions are accepted and silently ignored (no message): `serial.reopen_on_start`, `terminal.font_family`, `terminal.font_size_px`, `terminal.font_fallbacks`, and the whole `[ui]` and `[layout]` tables (any contents).
+- `--config PATH` loads that file instead of the default one; a missing or broken `--config` file is reported on the status line. Prefix then `W` writes the settings in effect (the file, the command-line options and the changes made while running) to the file in use.
 
 A complete `settings.toml` that lists every key (these values are the built-in defaults; you can delete any line):
 
@@ -203,6 +237,9 @@ flow = "none"               # none, xonxoff, rtscts
 dtr = "off"                 # on, off: DTR level after opening
 rts = "off"                 # on, off: RTS level after opening (ignored with rtscts)
 read_timeout_ms = 20        # 1..=100
+reconnect = true            # reopen the port after the link is lost
+reconnect_interval_ms = 1000  # 100..=60000
+release_settle_ms = 2000    # 0..=60000: closed time after a release
 
 [newline]
 receive = "auto"            # cr, crlf, lf, auto (see Newlines)
@@ -218,6 +255,11 @@ scrollback = 10000          # 0..=100000
 local_echo = false
 palette = "dark"            # a theme name, see Themes
 ambiguous_width = "auto"    # 1, 2, auto (see Platform notes)
+title = "rs-term {port}"    # {port} {baud} {frame} {encoding} {state} {device_title}; empty: leave the title
+bell = true                 # pass the device's bell on
+mouse_reporting = true      # tell the device about mouse events
+device_clipboard = false    # let the device set the clipboard (OSC 52)
+backspace = "bs"            # bs (0x08), del (0x7F)
 
 [log]
 directory = ""              # empty: platform default (see Logs)
@@ -225,7 +267,33 @@ name_template = "{port}_{date}_{time}.log"
 rotate_bytes = 10485760     # 64 KiB..=1 GiB
 rotate_keep = 5             # 1..=20
 text_encoding = "utf-8"     # utf-8 only
+timestamp = false           # time at the start of every logged line
+append = false              # add to an existing log file
+
+[send]
+char_delay_ms = 0           # 0..=10000: pause after every character
+line_delay_ms = 0           # 0..=60000: pause after every line
+
+[control]
+name = ""                   # empty: no control endpoint
+
+[transfer]
+directory = ""              # empty: the current directory
 ```
+
+Notes on the keys added in later versions (every one is optional):
+
+- `serial.reconnect`: reopen the port by itself after the link is lost (for example a USB adapter that was unplugged). `serial.reconnect_interval_ms` is the pause between attempts (100 to 60000). Prefix then `d` or `h` stops it until you connect again.
+- `serial.release_settle_ms`: how long a port released with prefix then `h` stays closed before rs-term reopens it (0 to 60000). `reopen_on_start` is still accepted and ignored.
+- `terminal.title`: a template for the title of the pane or window. Variables: `{port}`, `{baud}`, `{frame}`, `{encoding}`, `{state}` and `{device_title}` (the title the device itself sets). An empty string leaves the title alone.
+- `terminal.bell`: pass the device's bell on to the host terminal.
+- `terminal.mouse_reporting`: tell programs on the device about mouse events when they ask for them.
+- `terminal.device_clipboard`: let the device set the host clipboard (OSC 52). Off by default.
+- `terminal.backspace`: the byte the Backspace key sends, `bs` (`0x08`) or `del` (`0x7F`).
+- `log.timestamp`, `log.append`: see [Logs](#logs).
+- `send.char_delay_ms` and `send.line_delay_ms`: pause after every character and after every line when a string, a file or a paste is sent (0 to 10000 and 0 to 60000). `0` sends at full speed.
+- `control.name`: the name of the control endpoint (`--control`). Empty means none.
+- `transfer.directory`: where received files go and where file transfers start. Empty means the current directory.
 
 
 ## Newlines
@@ -252,6 +320,8 @@ Choose one with `--theme <NAME>` or `palette` under `[terminal]` in `settings.to
 ## Logs
 
 Prefix then `l` asks for a path, pre-filled with the default directory and file name. `--log PATH` starts a text log at startup. Text logs are UTF-8.
+
+Prefix then `B` starts a binary log (the bytes as they arrive, no conversion), and `--log-binary PATH` starts one at startup; it cannot be combined with `--log`. `log.timestamp` (or `--log-timestamp on`) puts the time at the start of every logged line. `log.append` (or `--log-append on`) adds to an existing file instead of replacing it.
 
 Default log directory (used when `log.directory` is empty):
 

@@ -1,13 +1,14 @@
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use futures_channel::mpsc as async_mpsc;
 
-use crate::error::PortError;
+use crate::error::{PortError, SessionError};
 use crate::IoEvent;
 
 use super::{PortIo, SerialParams, MAX_PENDING};
@@ -20,6 +21,15 @@ const MAX_CHUNK: usize = 4096;
 /// Short enough that a draining UI unblocks the read without a long stall,
 /// long enough that shutdown is observed while the buffer stays full.
 const SEND_WAIT: Duration = Duration::from_micros(200);
+/// Most bytes handed to the port in one `write`. The descriptor blocks, so a
+/// write returns only when the driver has taken every byte it was given: a
+/// large one would hold this thread (no reads, no commands, no cancel) for as
+/// long as the line needs to drain, and forever behind XOFF or a low CTS.
+const WRITE_CHUNK: usize = 512;
+/// How long one pump keeps writing chunks before it goes back to reading.
+const PUMP_BUDGET: Duration = Duration::from_millis(10);
+/// Commands the session may hold back while the command channel is full.
+const BACKLOG_COMMANDS: usize = 256;
 
 pub(crate) enum Command {
     /// One whole `Input`. The thread writes it in pieces; a paste is never
@@ -27,6 +37,16 @@ pub(crate) enum Command {
     Write {
         generation: u64,
         bytes: Vec<u8>,
+    },
+    /// Like `Write`, with a pause after each byte (`char_delay`) and after
+    /// each `eol` byte (`line_delay`, instead of `char_delay`). A zero
+    /// `char_delay` sends a whole line per step.
+    Paced {
+        generation: u64,
+        bytes: Vec<u8>,
+        char_delay: Duration,
+        line_delay: Duration,
+        eol: u8,
     },
     Apply(SerialParams),
     Break {
@@ -38,9 +58,93 @@ pub(crate) enum Command {
     Shutdown,
 }
 
+impl Command {
+    /// Bytes the command asks the port to send.
+    fn payload(&self) -> usize {
+        match self {
+            Command::Write { bytes, .. } | Command::Paced { bytes, .. } => bytes.len(),
+            _ => 0,
+        }
+    }
+
+    fn carries_bytes(&self) -> bool {
+        matches!(self, Command::Write { .. } | Command::Paced { .. })
+    }
+}
+
 pub(crate) struct WorkerHandle {
-    pub commands: SyncSender<Command>,
+    commands: SyncSender<Command>,
     pub join: JoinHandle<()>,
+    backlog: VecDeque<Command>,
+    backlog_bytes: usize,
+}
+
+impl WorkerHandle {
+    /// Queue `command` for the thread, behind every command that is already
+    /// waiting. A full command channel does not drop it: the command waits
+    /// here (up to `MAX_PENDING` bytes) until `flush` or the next `send` can
+    /// hand it over.
+    pub(crate) fn send(&mut self, command: Command) -> Result<(), SessionError> {
+        if matches!(command, Command::Cancel { .. }) {
+            // What was held back is cancelled too; only the settings stay.
+            self.backlog.retain(|held| !held.carries_bytes());
+            self.backlog_bytes = 0;
+        }
+        self.flush()?;
+        if self.backlog.is_empty() {
+            return match self.commands.try_send(command) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(command)) => self.hold(command),
+                Err(TrySendError::Disconnected(_)) => Err(SessionError::Port(PortError::Closed)),
+            };
+        }
+        self.hold(command)
+    }
+
+    fn hold(&mut self, command: Command) -> Result<(), SessionError> {
+        let payload = command.payload();
+        if self.backlog.len() >= BACKLOG_COMMANDS || self.backlog_bytes + payload > MAX_PENDING {
+            return Err(SessionError::Busy);
+        }
+        self.backlog_bytes += payload;
+        self.backlog.push_back(command);
+        Ok(())
+    }
+
+    /// Hand over what was held back, as far as the channel takes it.
+    pub(crate) fn flush(&mut self) -> Result<(), SessionError> {
+        while let Some(command) = self.backlog.pop_front() {
+            let payload = command.payload();
+            match self.commands.try_send(command) {
+                Ok(()) => self.backlog_bytes -= payload,
+                Err(TrySendError::Full(command)) => {
+                    self.backlog.push_front(command);
+                    return Ok(());
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.backlog.clear();
+                    self.backlog_bytes = 0;
+                    return Err(SessionError::Port(PortError::Closed));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes held back in the session because the channel was full.
+    #[cfg(test)]
+    pub(crate) fn backlog_bytes(&self) -> usize {
+        self.backlog_bytes
+    }
+
+    /// Ask the thread to stop without waiting for it. Whatever was held back
+    /// is dropped; the sender is dropped, which also ends a thread that never
+    /// saw the commands (full channel). Returns the thread to reap.
+    pub(crate) fn stop(self, generation: u64) -> JoinHandle<()> {
+        let _ = self.commands.try_send(Command::Cancel { generation });
+        let _ = self.commands.try_send(Command::Shutdown);
+        self.join
+    }
 }
 
 /// Status events travel on their own unbounded channel. A full data channel
@@ -91,6 +195,8 @@ pub(super) fn spawn_with(
         WorkerHandle {
             commands: cmd_tx,
             join,
+            backlog: VecDeque::new(),
+            backlog_bytes: 0,
         },
         Channels {
             data: data_rx,
@@ -154,12 +260,124 @@ enum Step {
     Stop,
 }
 
+/// A paced send waiting for the port, or (zero delays) a plain write that
+/// had to queue behind one so the order of the bytes is kept.
+struct Paced {
+    bytes: Vec<u8>,
+    at: usize,
+    char_delay: Duration,
+    line_delay: Duration,
+    eol: u8,
+    /// Earliest time the next step may be written.
+    next_at: Instant,
+}
+
+impl Paced {
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
+    /// Bytes of the next step: one byte with a character delay, a line with
+    /// only a line delay, a chunk without delays.
+    fn step_len(&self) -> usize {
+        let rest = &self.bytes[self.at..];
+        if !self.char_delay.is_zero() {
+            1
+        } else if self.line_delay.is_zero() {
+            rest.len().min(WRITE_CHUNK)
+        } else {
+            rest.iter()
+                .position(|byte| *byte == self.eol)
+                .map_or(rest.len(), |at| at + 1)
+                .min(WRITE_CHUNK)
+        }
+    }
+
+    fn delay_after(&self, last: u8) -> Duration {
+        if last == self.eol {
+            self.line_delay
+        } else {
+            self.char_delay
+        }
+    }
+
+    fn has_delay(&self) -> bool {
+        !(self.char_delay.is_zero() && self.line_delay.is_zero())
+    }
+}
+
+/// Everything the port thread keeps for sending.
+struct Tx {
+    pending: Vec<u8>,
+    pending_at: usize,
+    paced: VecDeque<Paced>,
+    break_until: Option<Instant>,
+    generation: u64,
+    /// Since when the port has accepted no byte although some wait.
+    stalled_since: Option<Instant>,
+    /// The read timeout last asked of the port while a paced send runs.
+    short_timeout: Option<Duration>,
+}
+
+impl Tx {
+    fn new(generation: u64) -> Self {
+        Self {
+            pending: Vec::new(),
+            pending_at: 0,
+            paced: VecDeque::new(),
+            break_until: None,
+            generation,
+            stalled_since: None,
+            short_timeout: None,
+        }
+    }
+
+    fn queued(&self) -> usize {
+        self.pending.len() - self.pending_at
+            + self.paced.iter().map(Paced::remaining).sum::<usize>()
+    }
+
+    /// Forget the bytes still waiting for the port. They were never counted
+    /// in the TX total, which only grows when the port accepts bytes.
+    fn drop_pending(&mut self) {
+        self.pending.clear();
+        self.pending_at = 0;
+        self.paced.clear();
+        self.stalled_since = None;
+    }
+
+    /// Something is ready to be written now (not merely waiting for a delay).
+    fn has_ready_work(&self, now: Instant) -> bool {
+        self.pending_at < self.pending.len()
+            || self.paced.front().is_some_and(|front| front.next_at <= now)
+    }
+
+    /// The read timeout the port should have: short enough to meet the next
+    /// paced step while one is waiting, the port's own otherwise.
+    fn wanted_timeout(&self, now: Instant) -> Option<Duration> {
+        if self.pending_at < self.pending.len() {
+            return None;
+        }
+        let front = self.paced.front().filter(|front| front.has_delay())?;
+        Some(
+            front
+                .next_at
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1)),
+        )
+    }
+
+    fn start_queue(&mut self) {
+        if self.pending_at >= self.pending.len() {
+            self.pending.clear();
+            self.pending_at = 0;
+        }
+    }
+}
+
 struct IoCtx<'a> {
     port: &'a mut Box<dyn PortIo>,
-    pending: &'a mut Vec<u8>,
-    pending_at: &'a mut usize,
-    break_until: &'a mut Option<Instant>,
-    generation: &'a mut u64,
+    tx: &'a mut Tx,
 }
 
 fn read_lost(error: &io::Error) -> PortError {
@@ -168,39 +386,74 @@ fn read_lost(error: &io::Error) -> PortError {
     }
 }
 
+fn refuse_backlog(out: &mut Outlet, bytes: usize) {
+    out.status(IoEvent::CommandFailed(PortError::Io {
+        message: format!(
+            "Send backlog would exceed the {} MiB limit; {} bytes not sent",
+            MAX_PENDING / (1024 * 1024),
+            bytes
+        ),
+    }));
+}
+
 fn handle_command(ctx: &mut IoCtx<'_>, out: &mut Outlet, command: Command) -> Step {
     match command {
         Command::Shutdown => Step::Stop,
         Command::Cancel { generation: next } => {
-            *ctx.generation = next;
-            drop_pending(ctx);
+            ctx.tx.generation = next;
+            ctx.tx.drop_pending();
             Step::Continue
         }
         Command::Write {
             generation: write_generation,
             bytes,
         } => {
-            if bytes.is_empty() {
+            if bytes.is_empty() || write_generation != ctx.tx.generation {
                 return Step::Continue;
             }
-            if write_generation != *ctx.generation {
+            ctx.tx.start_queue();
+            if ctx.tx.queued() + bytes.len() > MAX_PENDING {
+                refuse_backlog(out, bytes.len());
                 return Step::Continue;
             }
-            if *ctx.pending_at >= ctx.pending.len() {
-                ctx.pending.clear();
-                *ctx.pending_at = 0;
+            if ctx.tx.paced.is_empty() {
+                ctx.tx.pending.extend(bytes);
+            } else {
+                // A paced send is still running: keep the order.
+                ctx.tx.paced.push_back(Paced {
+                    bytes,
+                    at: 0,
+                    char_delay: Duration::ZERO,
+                    line_delay: Duration::ZERO,
+                    eol: b'\n',
+                    next_at: Instant::now(),
+                });
             }
-            if ctx.pending.len() - *ctx.pending_at + bytes.len() > MAX_PENDING {
-                out.status(IoEvent::CommandFailed(PortError::Io {
-                    message: format!(
-                        "Send backlog would exceed the {} MiB limit; {} bytes not sent",
-                        MAX_PENDING / (1024 * 1024),
-                        bytes.len()
-                    ),
-                }));
+            Step::Continue
+        }
+        Command::Paced {
+            generation: write_generation,
+            bytes,
+            char_delay,
+            line_delay,
+            eol,
+        } => {
+            if bytes.is_empty() || write_generation != ctx.tx.generation {
                 return Step::Continue;
             }
-            ctx.pending.extend(bytes);
+            ctx.tx.start_queue();
+            if ctx.tx.queued() + bytes.len() > MAX_PENDING {
+                refuse_backlog(out, bytes.len());
+                return Step::Continue;
+            }
+            ctx.tx.paced.push_back(Paced {
+                bytes,
+                at: 0,
+                char_delay,
+                line_delay,
+                eol,
+                next_at: Instant::now(),
+            });
             Step::Continue
         }
         Command::Apply(params) => {
@@ -213,52 +466,134 @@ fn handle_command(ctx: &mut IoCtx<'_>, out: &mut Outlet, command: Command) -> St
             if let Err(error) = ctx.port.set_break(true) {
                 out.status(IoEvent::CommandFailed(error));
             } else {
-                *ctx.break_until = Some(Instant::now() + hold);
+                ctx.tx.break_until = Some(Instant::now() + hold);
             }
             Step::Continue
         }
     }
 }
 
-/// Forget the bytes still waiting for the port. They were never counted in
-/// the TX total, which only grows when the port accepts bytes.
-fn drop_pending(ctx: &mut IoCtx<'_>) {
-    ctx.pending.clear();
-    *ctx.pending_at = 0;
+/// Account for one `write`. `Some(count)` is the bytes the port took (zero
+/// while it holds the line: CTS low, XOFF). `None`: the write failed, or the
+/// port took nothing for `write_timeout`; everything waiting was dropped and
+/// reported.
+fn settle_write(ctx: &mut IoCtx<'_>, out: &mut Outlet, result: io::Result<usize>) -> Option<usize> {
+    match result {
+        Ok(count) if count > 0 => {
+            out.written.fetch_add(count as u64, Ordering::Relaxed);
+            ctx.tx.stalled_since = None;
+            Some(count)
+        }
+        // CTS or XOFF holds the line. Keep the rest and retry, for a while.
+        Ok(_) => stalled(ctx, out),
+        Err(error)
+            if error.kind() == io::ErrorKind::TimedOut
+                || error.kind() == io::ErrorKind::Interrupted =>
+        {
+            stalled(ctx, out)
+        }
+        Err(error) => {
+            out.status(IoEvent::CommandFailed(PortError::Io {
+                message: format!(
+                    "Write failed; dropped the remaining {} bytes (OS: {error})",
+                    ctx.tx.queued()
+                ),
+            }));
+            ctx.tx.drop_pending();
+            None
+        }
+    }
+}
+
+fn stalled(ctx: &mut IoCtx<'_>, out: &mut Outlet) -> Option<usize> {
+    let limit = ctx.port.write_timeout();
+    let since = *ctx.tx.stalled_since.get_or_insert_with(Instant::now);
+    if since.elapsed() < limit {
+        return Some(0);
+    }
+    out.status(IoEvent::CommandFailed(PortError::Io {
+        message: format!(
+            "Write timed out after {:.1} s; dropped the remaining {} bytes (the port is not taking data)",
+            limit.as_secs_f32(),
+            ctx.tx.queued()
+        ),
+    }));
+    ctx.tx.drop_pending();
+    None
 }
 
 fn pump_tx(ctx: &mut IoCtx<'_>, out: &mut Outlet) {
-    if ctx.break_until.is_some_and(|until| Instant::now() >= until) {
+    if ctx
+        .tx
+        .break_until
+        .is_some_and(|until| Instant::now() >= until)
+    {
         if let Err(error) = ctx.port.set_break(false) {
             out.status(IoEvent::CommandFailed(error));
         }
-        *ctx.break_until = None;
+        ctx.tx.break_until = None;
     }
 
-    if *ctx.pending_at < ctx.pending.len() {
-        match ctx.port.write(&ctx.pending[*ctx.pending_at..]) {
-            Ok(0) => {}
-            Ok(count) => {
-                out.written.fetch_add(count as u64, Ordering::Relaxed);
-                *ctx.pending_at += count;
-                if *ctx.pending_at >= ctx.pending.len() {
-                    ctx.pending.clear();
-                    *ctx.pending_at = 0;
+    if ctx.tx.pending_at < ctx.tx.pending.len() {
+        pump_pending(ctx, out);
+    } else {
+        pump_paced(ctx, out);
+    }
+}
+
+fn pump_pending(ctx: &mut IoCtx<'_>, out: &mut Outlet) {
+    let started = Instant::now();
+    while ctx.tx.pending_at < ctx.tx.pending.len() {
+        let end = (ctx.tx.pending_at + WRITE_CHUNK).min(ctx.tx.pending.len());
+        let offered = end - ctx.tx.pending_at;
+        let result = ctx.port.write(&ctx.tx.pending[ctx.tx.pending_at..end]);
+        match settle_write(ctx, out, result) {
+            Some(count) if count > 0 => {
+                ctx.tx.pending_at += count;
+                if ctx.tx.pending_at >= ctx.tx.pending.len() {
+                    ctx.tx.pending.clear();
+                    ctx.tx.pending_at = 0;
+                }
+                if count < offered {
+                    return;
                 }
             }
-            // CTS or XOFF holds the line. Keep the rest and retry.
-            Err(error)
-                if error.kind() == io::ErrorKind::TimedOut
-                    || error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => {
-                out.status(IoEvent::CommandFailed(PortError::Io {
-                    message: format!(
-                        "Write failed; dropped the remaining {} bytes (OS: {error})",
-                        ctx.pending.len() - *ctx.pending_at
-                    ),
-                }));
-                drop_pending(ctx);
-            }
+            _ => return,
+        }
+        if started.elapsed() >= PUMP_BUDGET {
+            return;
+        }
+    }
+}
+
+fn pump_paced(ctx: &mut IoCtx<'_>, out: &mut Outlet) {
+    let started = Instant::now();
+    loop {
+        let now = Instant::now();
+        let Some(front) = ctx.tx.paced.front() else {
+            return;
+        };
+        if front.next_at > now {
+            return;
+        }
+        let end = front.at + front.step_len();
+        let result = ctx.port.write(&front.bytes[front.at..end]);
+        let offered = end - front.at;
+        let Some(count) = settle_write(ctx, out, result).filter(|count| *count > 0) else {
+            return;
+        };
+        let Some(front) = ctx.tx.paced.front_mut() else {
+            return;
+        };
+        front.at += count;
+        let last = front.bytes[front.at - 1];
+        front.next_at = Instant::now() + front.delay_after(last);
+        let wait = !front.delay_after(last).is_zero();
+        if front.at >= front.bytes.len() {
+            ctx.tx.paced.pop_front();
+        }
+        if count < offered || wait || started.elapsed() >= PUMP_BUDGET {
+            return;
         }
     }
 }
@@ -267,21 +602,21 @@ fn worker_loop(
     mut port: Box<dyn PortIo>,
     mut out: Outlet,
     commands: Receiver<Command>,
-    mut generation: u64,
+    generation: u64,
 ) {
     let mut buffer = [0u8; MAX_CHUNK];
-    let mut pending: Vec<u8> = Vec::new();
-    let mut pending_at = 0usize;
-    let mut break_until: Option<Instant> = None;
+    let mut tx = Tx::new(generation);
     loop {
         let mut read_was_idle = false;
+        let wanted = tx.wanted_timeout(Instant::now());
+        if wanted != tx.short_timeout {
+            port.set_read_timeout(wanted);
+            tx.short_timeout = wanted;
+        }
         let read = port.read(&mut buffer);
         let mut ctx = IoCtx {
             port: &mut port,
-            pending: &mut pending,
-            pending_at: &mut pending_at,
-            break_until: &mut break_until,
-            generation: &mut generation,
+            tx: &mut tx,
         };
         match read {
             // `serialport` on Windows turns a zero-length ReadFile into
@@ -320,10 +655,7 @@ fn worker_loop(
                     saw_command = true;
                     let mut ctx = IoCtx {
                         port: &mut port,
-                        pending: &mut pending,
-                        pending_at: &mut pending_at,
-                        break_until: &mut break_until,
-                        generation: &mut generation,
+                        tx: &mut tx,
                     };
                     if handle_command(&mut ctx, &mut out, command) == Step::Stop {
                         return;
@@ -336,14 +668,11 @@ fn worker_loop(
 
         let mut ctx = IoCtx {
             port: &mut port,
-            pending: &mut pending,
-            pending_at: &mut pending_at,
-            break_until: &mut break_until,
-            generation: &mut generation,
+            tx: &mut tx,
         };
         pump_tx(&mut ctx, &mut out);
 
-        if read_was_idle && !saw_command && pending_at >= pending.len() {
+        if read_was_idle && !saw_command && !tx.has_ready_work(Instant::now()) {
             // A real port already blocked inside `read` for `read_timeout`.
             // This yield only matters for a mock that returns TimedOut
             // without blocking, so the test thread cannot spin a core.

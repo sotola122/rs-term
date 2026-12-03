@@ -48,19 +48,134 @@ pub enum Command {
     Connect,
     Disconnect,
     Reconnect,
+    /// Hand the port to another program until it is free again.
+    Release,
     Break,
     LogStart,
+    LogBinary,
     LogStop,
     SendString,
     SendFile,
+    /// XMODEM / YMODEM / ZMODEM file transfer.
+    Transfer,
+    Macro,
     Baud,
     Encoding,
-    Help,
-    Quit,
+    LocalEcho,
+    RxNewline,
+    TxNewline,
     Paste,
     /// Open the theme picker.
     Theme,
+    SaveSettings,
+    Search,
+    Help,
+    Quit,
     Cancel,
+}
+
+/// The key `Esc` has in [`COMMANDS`].
+pub const ESC_KEY: char = '\u{1b}';
+
+/// One command after the prefix key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// The key pressed after the prefix ([`ESC_KEY`] stands for Esc).
+    pub key: char,
+    pub command: Command,
+    /// A short word for the status line.
+    pub label: &'static str,
+    /// One line for the help overlay and the command-line help.
+    pub help: &'static str,
+}
+
+impl CommandSpec {
+    /// The key as it is printed: the character, or `Esc`.
+    pub fn key_text(&self) -> String {
+        if self.key == ESC_KEY {
+            "Esc".into()
+        } else {
+            self.key.to_string()
+        }
+    }
+}
+
+const fn spec(key: char, command: Command, label: &'static str, help: &'static str) -> CommandSpec {
+    CommandSpec {
+        key,
+        command,
+        label,
+        help,
+    }
+}
+
+/// Every command after the prefix key, in display order. The key handling,
+/// the status line, the help overlay and `--help` all read this table.
+pub const COMMANDS: &[CommandSpec] = &[
+    spec('c', Command::Connect, "connect", "connect to the port"),
+    spec('d', Command::Disconnect, "disconnect", "disconnect"),
+    spec('r', Command::Reconnect, "reconnect", "reconnect"),
+    spec(
+        'h',
+        Command::Release,
+        "release",
+        "release the port to another program; reopen when it is free",
+    ),
+    spec('b', Command::Break, "break", "send a break (250 ms)"),
+    spec('l', Command::LogStart, "log", "start a text log"),
+    spec('B', Command::LogBinary, "binary log", "start a binary log"),
+    spec('L', Command::LogStop, "stop log", "stop the log"),
+    spec('s', Command::SendString, "send", "send a string"),
+    spec('f', Command::SendFile, "file", "send a file"),
+    spec(
+        'x',
+        Command::Transfer,
+        "transfer",
+        "transfer a file (XMODEM, YMODEM or ZMODEM)",
+    ),
+    spec('m', Command::Macro, "macro", "run a macro file"),
+    spec('u', Command::Baud, "baud", "change the baud rate"),
+    spec('e', Command::Encoding, "encoding", "change the encoding"),
+    spec('E', Command::LocalEcho, "local echo", "toggle local echo"),
+    spec(
+        'n',
+        Command::RxNewline,
+        "rx newline",
+        "cycle the receive newline (auto, cr, crlf, lf)",
+    ),
+    spec(
+        'N',
+        Command::TxNewline,
+        "tx newline",
+        "cycle the transmit newline (cr, crlf, lf)",
+    ),
+    spec(
+        'p',
+        Command::Paste,
+        "paste",
+        "paste the clipboard (Shift+Insert does it without the prefix)",
+    ),
+    spec('t', Command::Theme, "theme", "pick a theme from a list"),
+    spec(
+        'W',
+        Command::SaveSettings,
+        "save",
+        "save the current settings to settings.toml",
+    ),
+    spec('/', Command::Search, "search", "search the scrollback"),
+    spec('?', Command::Help, "help", "this help"),
+    spec('q', Command::Quit, "quit", "quit"),
+    spec(ESC_KEY, Command::Cancel, "cancel", "cancel"),
+];
+
+/// The command lines of the help overlay and of `--help`: the key, then
+/// what it does, one command per line.
+pub fn command_help() -> String {
+    let mut text = String::new();
+    for spec in COMMANDS {
+        text.push_str(&format!("  {:<5}{}\n", spec.key_text(), spec.help));
+    }
+    text
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,26 +260,18 @@ fn prefix_action(key: &KeyEvent, prefix: Prefix) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
         return Action::Ignore;
     }
-    let command = match key.code {
-        KeyCode::Esc => Command::Cancel,
-        KeyCode::Char('c') => Command::Connect,
-        KeyCode::Char('d') => Command::Disconnect,
-        KeyCode::Char('r') => Command::Reconnect,
-        KeyCode::Char('b') => Command::Break,
-        KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::SHIFT) => Command::LogStop,
-        KeyCode::Char('L') => Command::LogStop,
-        KeyCode::Char('l') => Command::LogStart,
-        KeyCode::Char('s') => Command::SendString,
-        KeyCode::Char('f') => Command::SendFile,
-        KeyCode::Char('u') => Command::Baud,
-        KeyCode::Char('e') => Command::Encoding,
-        KeyCode::Char('p') => Command::Paste,
-        KeyCode::Char('t') => Command::Theme,
-        KeyCode::Char('?') => Command::Help,
-        KeyCode::Char('q') => Command::Quit,
+    let ch = match key.code {
+        KeyCode::Esc => ESC_KEY,
+        // Some terminals report Shift+letter as the lowercase letter with
+        // the Shift modifier.
+        KeyCode::Char(ch) if key.modifiers.contains(KeyModifiers::SHIFT) => ch.to_ascii_uppercase(),
+        KeyCode::Char(ch) => ch,
         _ => return Action::Ignore,
     };
-    Action::Run(command)
+    match COMMANDS.iter().find(|spec| spec.key == ch) {
+        Some(spec) => Action::Run(spec.command),
+        None => Action::Ignore,
+    }
 }
 
 pub fn is_prefix(key: &KeyEvent, prefix: Prefix) -> bool {
@@ -385,5 +492,79 @@ mod tests {
             bracket
         ));
         assert_eq!(Prefix::default().byte(), 0x01);
+    }
+
+    fn after_prefix(code: KeyCode, modifiers: KeyModifiers) -> Action {
+        classify(&key(code, modifiers), Prefix::default(), Focus::Prefix)
+    }
+
+    #[test]
+    fn every_table_key_runs_its_command() {
+        for spec in COMMANDS {
+            let code = if spec.key == ESC_KEY {
+                KeyCode::Esc
+            } else {
+                KeyCode::Char(spec.key)
+            };
+            assert_eq!(
+                after_prefix(code, KeyModifiers::empty()),
+                Action::Run(spec.command),
+                "{}",
+                spec.key_text()
+            );
+        }
+    }
+
+    #[test]
+    fn the_table_has_unique_keys_and_commands_in_display_order() {
+        let keys: Vec<String> = COMMANDS.iter().map(CommandSpec::key_text).collect();
+        assert_eq!(
+            keys.join(" "),
+            "c d r h b l B L s f x m u e E n N p t W / ? q Esc"
+        );
+        for (index, spec) in COMMANDS.iter().enumerate() {
+            assert!(
+                COMMANDS[..index]
+                    .iter()
+                    .all(|other| other.key != spec.key && other.command != spec.command),
+                "{}",
+                spec.key_text()
+            );
+            assert!(!spec.label.is_empty() && !spec.help.is_empty());
+            assert!(spec.label.is_ascii() && spec.help.is_ascii());
+        }
+    }
+
+    #[test]
+    fn shift_turns_a_reported_lowercase_letter_into_its_capital() {
+        let shift = KeyModifiers::SHIFT;
+        assert_eq!(
+            after_prefix(KeyCode::Char('l'), shift),
+            Action::Run(Command::LogStop)
+        );
+        assert_eq!(
+            after_prefix(KeyCode::Char('b'), shift),
+            Action::Run(Command::LogBinary)
+        );
+        assert_eq!(
+            after_prefix(KeyCode::Char('W'), shift),
+            Action::Run(Command::SaveSettings)
+        );
+        assert_eq!(
+            after_prefix(KeyCode::Char('l'), KeyModifiers::empty()),
+            Action::Run(Command::LogStart)
+        );
+        assert_eq!(
+            after_prefix(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Action::Ignore
+        );
+    }
+
+    #[test]
+    fn the_command_help_has_one_line_per_command() {
+        let help = command_help();
+        assert_eq!(help.lines().count(), COMMANDS.len());
+        assert!(help.contains("  Esc  cancel"), "{help}");
+        assert!(help.contains("  B    start a binary log"), "{help}");
     }
 }

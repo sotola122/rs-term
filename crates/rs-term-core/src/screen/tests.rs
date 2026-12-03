@@ -1,5 +1,6 @@
 use super::*;
 use crate::codec::{Newline, ReceiveNewline, TransmitNewline};
+use crate::theme::default_palette;
 
 fn screen_with(columns: usize, wide: bool) -> Screen {
     Screen::new(
@@ -12,6 +13,7 @@ fn screen_with(columns: usize, wide: bool) -> Screen {
             transmit: TransmitNewline::Cr,
         },
         wide,
+        default_palette(),
     )
 }
 
@@ -38,6 +40,7 @@ fn auto_newline_keeps_a_redrawn_prompt_on_one_row() {
             transmit: TransmitNewline::Cr,
         },
         false,
+        default_palette(),
     );
     screen.apply_bytes(b"line one\r\nline two\nnexia> ");
     let mut typed = String::new();
@@ -118,6 +121,7 @@ fn shift_jis_escape_is_a_cursor_command_not_a_prolonged_sound() {
             transmit: TransmitNewline::Cr,
         },
         false,
+        default_palette(),
     );
     screen.apply_bytes(&[0x81, 0x1B, 0x5B, 0x48]);
     let row = &screen.visible_rows()[0];
@@ -252,4 +256,208 @@ fn the_setting_parses_and_fixed_values_ignore_the_console() {
     assert_eq!(AmbiguousWidth::parse("3"), None);
     assert!(!AmbiguousWidth::One.resolve());
     assert!(AmbiguousWidth::Two.resolve());
+}
+
+fn xterm_rgb(rgb: Rgb) -> String {
+    format!(
+        "rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}",
+        rgb.r, rgb.g, rgb.b
+    )
+}
+
+#[test]
+fn cursor_shape_and_blink_follow_decscusr() {
+    let mut screen = screen();
+    let cursor = screen.snapshot().cursor;
+    assert_eq!((cursor.shape, cursor.blinking), (CursorKind::Block, false));
+    let cases: [(&[u8], CursorKind, bool); 6] = [
+        (b"\x1b[5 q", CursorKind::Beam, true),
+        (b"\x1b[6 q", CursorKind::Beam, false),
+        (b"\x1b[3 q", CursorKind::Underline, true),
+        (b"\x1b[4 q", CursorKind::Underline, false),
+        (b"\x1b[1 q", CursorKind::Block, true),
+        (b"\x1b[2 q", CursorKind::Block, false),
+    ];
+    for (bytes, shape, blinking) in cases {
+        screen.apply_bytes(bytes);
+        let cursor = screen.snapshot().cursor;
+        assert_eq!(
+            (cursor.shape, cursor.blinking),
+            (shape, blinking),
+            "{bytes:?}"
+        );
+        assert!(cursor.visible);
+    }
+    screen.apply_bytes(b"\x1b[?25l");
+    assert!(!screen.snapshot().cursor.visible);
+}
+
+#[test]
+fn osc_4_override_turns_a_named_cell_color_into_rgb() {
+    let mut screen = screen();
+    screen.apply_bytes(b"\x1b]4;1;rgb:ff/80/00\x07\x1b[31mR\x1b[32mG\x1b[38;5;1mI");
+    let snap = screen.snapshot();
+    let orange = Rgb {
+        r: 255,
+        g: 128,
+        b: 0,
+    };
+    assert_eq!(snap.cells[0].fg, CellColor::Rgb(orange));
+    assert_eq!(snap.cells[1].fg, CellColor::Named(AnsiName::Green));
+    // An indexed color stays indexed; the snapshot carries its override.
+    assert_eq!(snap.cells[2].fg, CellColor::Indexed(1));
+    assert_eq!(snap.color_overrides[1], Some(orange));
+    screen.apply_bytes(b"\x1b]104;1\x07\x1b[H\x1b[31mR");
+    assert_eq!(
+        screen.snapshot().cells[0].fg,
+        CellColor::Named(AnsiName::Red)
+    );
+}
+
+#[test]
+fn osc_10_11_12_override_the_defaults_and_the_cursor() {
+    let mut screen = screen();
+    let snap = screen.snapshot();
+    assert_eq!(
+        (snap.default_fg, snap.default_bg, snap.cursor_color),
+        (None, None, None)
+    );
+    screen.apply_bytes(b"\x1b]10;#102030\x07\x1b]11;#405060\x07\x1b]12;#708090\x07x");
+    let snap = screen.snapshot();
+    let fg = Rgb {
+        r: 0x10,
+        g: 0x20,
+        b: 0x30,
+    };
+    let bg = Rgb {
+        r: 0x40,
+        g: 0x50,
+        b: 0x60,
+    };
+    let cursor = Rgb {
+        r: 0x70,
+        g: 0x80,
+        b: 0x90,
+    };
+    assert_eq!(snap.default_fg, Some(fg));
+    assert_eq!(snap.default_bg, Some(bg));
+    assert_eq!(snap.cursor_color, Some(cursor));
+    // Text with the default colors paints with the overrides.
+    assert_eq!(snap.cells[0].fg, CellColor::Rgb(fg));
+    assert_eq!(snap.cells[0].bg, CellColor::Rgb(bg));
+    assert_eq!(snap.cells[5].bg, CellColor::Rgb(bg));
+}
+
+#[test]
+fn title_set_and_reset_are_reported_once() {
+    let mut screen = screen();
+    assert_eq!(screen.apply_bytes(b"text").title, None);
+    let set = screen.apply_bytes(b"\x1b[22t\x1b]2;nexia\x07");
+    assert_eq!(set.title, Some(Some("nexia".to_string())));
+    assert_eq!(screen.apply_bytes(b"more").title, None);
+    // Popping the saved (default) title resets it.
+    let reset = screen.apply_bytes(b"\x1b[23t");
+    assert_eq!(reset.title, Some(None));
+}
+
+#[test]
+fn bell_is_reported_once_per_ring() {
+    let mut screen = screen();
+    assert!(!screen.apply_bytes(b"quiet").bell);
+    assert!(screen.apply_bytes(b"\x07").bell);
+    assert!(!screen.apply_bytes(b"after").bell);
+}
+
+#[test]
+fn osc_52_store_reaches_the_outcome_and_load_is_never_answered() {
+    let mut screen = screen();
+    let store = screen.apply_bytes(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+    assert_eq!(store.clipboard, Some("hello world".to_string()));
+    assert!(store.replies.is_empty());
+    let load = screen.apply_bytes(b"\x1b]52;c;?\x07");
+    assert_eq!(load.clipboard, None);
+    assert!(load.replies.is_empty());
+}
+
+#[test]
+fn color_queries_answer_the_current_color_with_the_same_terminator() {
+    let palette = default_palette();
+    let mut screen = screen();
+    let answers: [(&[u8], String); 6] = [
+        (
+            b"\x1b]10;?\x07",
+            format!("\x1b]10;{}\x07", xterm_rgb(palette.foreground)),
+        ),
+        (
+            b"\x1b]11;?\x1b\\",
+            format!("\x1b]11;{}\x1b\\", xterm_rgb(palette.background)),
+        ),
+        (
+            b"\x1b]12;?\x07",
+            format!("\x1b]12;{}\x07", xterm_rgb(palette.cursor)),
+        ),
+        (
+            b"\x1b]4;1;?\x07",
+            format!("\x1b]4;1;{}\x07", xterm_rgb(palette.ansi[1])),
+        ),
+        // The cube and gray ramp: 196 is 255,0,0 and 244 is 128.
+        (
+            b"\x1b]4;196;?\x07",
+            format!("\x1b]4;196;{}\x07", xterm_rgb(Rgb { r: 255, g: 0, b: 0 })),
+        ),
+        (
+            b"\x1b]4;244;?\x07",
+            format!(
+                "\x1b]4;244;{}\x07",
+                xterm_rgb(Rgb {
+                    r: 128,
+                    g: 128,
+                    b: 128
+                })
+            ),
+        ),
+    ];
+    for (query, expected) in answers {
+        let outcome = screen.apply_bytes(query);
+        assert_eq!(outcome.replies, vec![expected.into_bytes()], "{query:?}");
+    }
+    screen.apply_bytes(b"\x1b]11;rgb:11/22/33\x07");
+    let changed = screen.apply_bytes(b"\x1b]11;?\x07");
+    assert_eq!(
+        changed.replies,
+        vec![b"\x1b]11;rgb:1111/2222/3333\x07".to_vec()]
+    );
+}
+
+#[test]
+fn a_query_answers_the_color_in_effect_when_it_was_asked() {
+    let mut screen = screen();
+    let outcome =
+        screen.apply_bytes(b"\x1b]11;rgb:11/22/33\x07\x1b]11;?\x07\x1b]11;rgb:aa/bb/cc\x07");
+    assert_eq!(
+        outcome.replies,
+        vec![b"\x1b]11;rgb:1111/2222/3333\x07".to_vec()]
+    );
+}
+
+#[test]
+fn modes_follow_the_private_mode_sequences() {
+    let mut screen = screen();
+    assert_eq!(screen.modes(), TermModes::default());
+    screen.apply_bytes(b"\x1b[?1h\x1b=\x1b[?1004h\x1b[?2004h\x1b[?1000h");
+    let modes = screen.modes();
+    assert!(modes.app_cursor && modes.app_keypad);
+    assert!(modes.focus_reporting && modes.bracketed_paste);
+    assert_eq!(modes.mouse, MouseMode::Normal);
+    assert_eq!(modes.mouse_encoding, MouseEncoding::Default);
+
+    screen.apply_bytes(b"\x1b[?1002h\x1b[?1006h");
+    assert_eq!(screen.modes().mouse, MouseMode::ButtonEvent);
+    assert_eq!(screen.modes().mouse_encoding, MouseEncoding::Sgr);
+    screen.apply_bytes(b"\x1b[?1003h\x1b[?1005h");
+    assert_eq!(screen.modes().mouse, MouseMode::AnyEvent);
+    assert_eq!(screen.modes().mouse_encoding, MouseEncoding::Utf8);
+
+    screen.apply_bytes(b"\x1b[?1l\x1b>\x1b[?1004l\x1b[?2004l\x1b[?1003l\x1b[?1005l");
+    assert_eq!(screen.modes(), TermModes::default());
 }

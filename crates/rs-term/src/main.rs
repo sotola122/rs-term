@@ -30,7 +30,11 @@ fn main() {
         }
     };
     if cli.help {
-        print!("{}", cli::HELP);
+        print!("{}", cli::HELP.as_str());
+        return;
+    }
+    if cli.version {
+        println!("{}", cli::version_line());
         return;
     }
     if let Err(error) = run(cli) {

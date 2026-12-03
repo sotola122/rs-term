@@ -6,6 +6,7 @@
 //! for the text log (§5.10, review R19). CSI and OSC do not call `input`.
 
 mod color;
+mod modes;
 mod reply;
 #[cfg(test)]
 mod tests;
@@ -18,18 +19,22 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
+use alacritty_terminal::term::color::COUNT;
+use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::vte::ansi::{
-    self, Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink,
-    KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, PrivateMode, Processor,
+    Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor, PrivateMode, Processor,
     Rgb as VteRgb, StandardCharset, TabulationClearMode,
 };
 
 use crate::codec::{Codec, Newline, NewlineConverter, SessionEncoding};
+use crate::theme::TerminalPalette;
 
 use color::map_color;
 pub use color::{AnsiName, CellColor, Rgb};
-use reply::ReplyListener;
+pub use modes::{MouseEncoding, MouseMode, TermModes};
+pub use reply::DeviceEvents;
+use reply::{Events, ReplyListener};
 #[cfg(test)]
 use width::is_ambiguous_wide;
 use width::put_char;
@@ -55,11 +60,22 @@ pub struct ScreenCell {
     pub selected: bool,
 }
 
+/// The cursor shape an application selected (DECSCUSR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorKind {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenCursor {
     pub line: i32,
     pub column: usize,
     pub visible: bool,
+    pub shape: CursorKind,
+    pub blinking: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +85,15 @@ pub struct ScreenSnapshot {
     pub display_offset: usize,
     pub cells: Vec<ScreenCell>,
     /// Indexed overrides from `Term::colors`, including 256/257/258 and dim.
+    /// A named cell color with an override is already `CellColor::Rgb`; the
+    /// indexed colors are resolved against this.
     pub color_overrides: Vec<Option<Rgb>>,
+    /// The default foreground when the remote changed it (OSC 10).
+    pub default_fg: Option<Rgb>,
+    /// The default background when the remote changed it (OSC 11).
+    pub default_bg: Option<Rgb>,
+    /// The cursor color when the remote changed it (OSC 12).
+    pub cursor_color: Option<Rgb>,
     pub cursor: ScreenCursor,
 }
 
@@ -86,6 +110,11 @@ pub(crate) struct ApplyOutcome {
     pub text: Vec<TextAtom>,
     pub replies: Vec<Vec<u8>>,
     pub notes: Vec<String>,
+    /// A new window title; `Some(None)` resets it.
+    pub title: Option<Option<String>>,
+    pub bell: bool,
+    /// OSC 52 text to store in the clipboard.
+    pub clipboard: Option<String>,
 }
 
 struct Size {
@@ -134,6 +163,8 @@ struct Logged<'a> {
     term: &'a mut Term<ReplyListener>,
     out: &'a mut Vec<TextAtom>,
     charsets: &'a mut Charsets,
+    events: &'a RefCell<Events>,
+    palette: &'a TerminalPalette,
     wide: bool,
 }
 
@@ -187,6 +218,15 @@ impl Handler for Logged<'_> {
         self.term.reset_state();
     }
 
+    fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        self.term.dynamic_color_sequence(prefix, index, terminator);
+        // Answer now, so a later color change in the same chunk does not
+        // alter the answer.
+        self.events
+            .borrow_mut()
+            .answer_color_queries(self.term.colors(), self.palette);
+    }
+
     // `Term` leaves set_mouse_cursor_icon, set_modify_other_keys,
     // report_modify_other_keys and set_scp at the trait defaults (no-ops), so
     // they are not forwarded.
@@ -235,7 +275,6 @@ impl Handler for Logged<'_> {
         fn set_keypad_application_mode(&mut self);
         fn unset_keypad_application_mode(&mut self);
         fn set_color(&mut self, index: usize, color: VteRgb);
-        fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str);
         fn reset_color(&mut self, index: usize);
         fn clipboard_store(&mut self, clipboard: u8, data: &[u8]);
         fn clipboard_load(&mut self, clipboard: u8, terminator: &str);
@@ -258,8 +297,8 @@ pub(crate) struct Screen {
     charsets: Charsets,
     codec: Codec,
     newlines: NewlineConverter,
-    replies: Rc<RefCell<Vec<Vec<u8>>>>,
-    notes: Rc<RefCell<Vec<String>>>,
+    events: Rc<RefCell<Events>>,
+    palette: TerminalPalette,
     columns: usize,
     rows: usize,
     wide: bool,
@@ -273,14 +312,15 @@ impl Screen {
         encoding: SessionEncoding,
         newline: Newline,
         wide: bool,
+        palette: TerminalPalette,
     ) -> Self {
         let columns = columns.max(1);
         let rows = rows.max(1);
-        let replies = Rc::new(RefCell::new(Vec::new()));
-        let notes = Rc::new(RefCell::new(Vec::new()));
+        let events = Rc::new(RefCell::new(Events::default()));
         let config = Config {
             scrolling_history: scrollback,
-            osc52: Osc52::Disabled,
+            // Only stores reach the frontend; `Term` still refuses loads.
+            osc52: Osc52::OnlyCopy,
             kitty_keyboard: false,
             ..Config::default()
         };
@@ -291,8 +331,7 @@ impl Screen {
                 screen_lines: rows,
             },
             ReplyListener {
-                replies: Rc::clone(&replies),
-                notes: Rc::clone(&notes),
+                events: Rc::clone(&events),
             },
         );
         Self {
@@ -301,8 +340,8 @@ impl Screen {
             charsets: Charsets::default(),
             codec: Codec::new(encoding),
             newlines: NewlineConverter::new(newline.receive),
-            replies,
-            notes,
+            events,
+            palette,
             columns,
             rows,
             wide,
@@ -345,13 +384,19 @@ impl Screen {
             term: &mut self.term,
             out: &mut text,
             charsets: &mut self.charsets,
+            events: &self.events,
+            palette: &self.palette,
             wide: self.wide,
         };
         self.parser.advance(&mut handler, converted);
+        let mut events = self.events.borrow_mut();
         ApplyOutcome {
             text,
-            replies: self.replies.borrow_mut().drain(..).collect(),
-            notes: self.notes.borrow_mut().drain(..).collect(),
+            replies: std::mem::take(&mut events.replies),
+            notes: std::mem::take(&mut events.notes),
+            title: events.title.take(),
+            bell: std::mem::take(&mut events.bell),
+            clipboard: events.clipboard.take(),
         }
     }
 
@@ -381,12 +426,13 @@ impl Screen {
         });
     }
 
-    pub(crate) fn app_cursor(&self) -> bool {
-        self.term.mode().contains(TermMode::APP_CURSOR)
+    /// The modes that decide what keys, mouse and focus send.
+    pub(crate) fn modes(&self) -> TermModes {
+        TermModes::from_term(*self.term.mode())
     }
 
     pub(crate) fn bracketed_paste(&self) -> bool {
-        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+        self.modes().bracketed_paste
     }
 
     pub(crate) fn scroll_lines(&mut self, delta: i32) {
@@ -432,6 +478,7 @@ impl Screen {
 
     pub(crate) fn snapshot(&self) -> ScreenSnapshot {
         let content = self.term.renderable_content();
+        let colors = content.colors;
         let mut cells = Vec::new();
         for indexed in content.display_iter {
             let cell = indexed.cell;
@@ -456,8 +503,8 @@ impl Screen {
             cells.push(ScreenCell {
                 text,
                 width,
-                fg: map_color(cell.fg),
-                bg: map_color(cell.bg),
+                fg: map_color(cell.fg, colors),
+                bg: map_color(cell.bg, colors),
                 flags: CellFlags {
                     inverse: cell.flags.contains(Flags::INVERSE),
                     bold: cell.flags.contains(Flags::BOLD),
@@ -469,25 +516,29 @@ impl Screen {
                 selected,
             });
         }
-        let mut color_overrides = Vec::with_capacity(269);
-        for index in 0..269 {
-            color_overrides.push(content.colors[index].map(|rgb| Rgb {
-                r: rgb.r,
-                g: rgb.g,
-                b: rgb.b,
-            }));
-        }
-        let shape_hidden = content.cursor.shape == ansi::CursorShape::Hidden;
+        let color_overrides = (0..COUNT)
+            .map(|index| colors[index].map(Rgb::from))
+            .collect();
+        let style = self.term.cursor_style();
         ScreenSnapshot {
             columns: self.columns,
             rows: self.rows,
             display_offset: content.display_offset,
             cells,
             color_overrides,
+            default_fg: colors[NamedColor::Foreground].map(Rgb::from),
+            default_bg: colors[NamedColor::Background].map(Rgb::from),
+            cursor_color: colors[NamedColor::Cursor].map(Rgb::from),
             cursor: ScreenCursor {
                 line: content.cursor.point.line.0,
                 column: content.cursor.point.column.0,
-                visible: !shape_hidden,
+                visible: content.cursor.shape != CursorShape::Hidden,
+                shape: match style.shape {
+                    CursorShape::Underline => CursorKind::Underline,
+                    CursorShape::Beam => CursorKind::Beam,
+                    _ => CursorKind::Block,
+                },
+                blinking: style.blinking,
             },
         }
     }

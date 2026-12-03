@@ -2,19 +2,33 @@
 //! RX/TX and a message on the right, or the command list while the prefix is
 //! armed.
 
+use std::sync::LazyLock;
+
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use rs_term_core::{Rgb, Severity, UiColors};
+
+use crate::keys::COMMANDS;
 
 /// Cut text ends with ASCII dots: "…" is two cells wide on a Japanese
 /// console (code page 932), which would overflow the row by one cell.
 pub const ELLIPSIS: &str = "...";
 
-/// What the right side shows while the prefix is armed.
-pub const PREFIX_COMMANDS: &str = "c connect  d disconnect  r reconnect  b break  l log  L stop log  s send  f file  u baud  e encoding  p paste  t theme  ? help  q quit  Esc cancel";
+/// What the right side shows while the prefix is armed: every command of
+/// the table as `key label`.
+pub static PREFIX_COMMANDS: LazyLock<String> = LazyLock::new(|| {
+    let items: Vec<String> = COMMANDS
+        .iter()
+        .map(|spec| format!("{} {}", spec.key_text(), spec.label))
+        .collect();
+    items.join("  ")
+});
 
 /// The keys alone, for when the full list does not fit.
-pub const PREFIX_KEYS: &str = "c d r b l L s f u e p t ? q Esc";
+pub static PREFIX_KEYS: LazyLock<String> = LazyLock::new(|| {
+    let keys: Vec<String> = COMMANDS.iter().map(|spec| spec.key_text()).collect();
+    keys.join(" ")
+});
 
 /// The link as the status line shows it: one ASCII symbol and its color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,16 +134,16 @@ pub fn status_line(view: &StatusView, width: u16) -> Line<'static> {
     let mut left: usize = spans.iter().map(Span::width).sum();
     if view.prefix {
         let fits = |left: usize, list: &str| left + GAP + Span::raw(list).width() <= width;
-        let mut list = PREFIX_COMMANDS;
+        let mut list: &str = &PREFIX_COMMANDS;
         if !fits(left, list) {
-            list = PREFIX_KEYS;
+            list = &PREFIX_KEYS;
             if !fits(left, list) {
                 // Give the whole row to the list: keep the symbol and PREFIX.
                 spans.truncate(2);
                 spans[1] = Span::styled(" PREFIX", normal.fg(warn));
                 left = spans.iter().map(Span::width).sum();
-                if fits(left, PREFIX_COMMANDS) {
-                    list = PREFIX_COMMANDS;
+                if fits(left, &PREFIX_COMMANDS) {
+                    list = &PREFIX_COMMANDS;
                 }
             }
         }
@@ -380,10 +394,15 @@ mod tests {
         let row = render(&view, 120);
         assert!(row.starts_with(ARMED), "{row:?}");
         assert!(!row.contains("port busy") && !row.contains("RX"), "{row:?}");
-        // 120 - 43 = 77 cells: the full list (146) does not fit, the keys do.
-        assert!(row.ends_with(&format!("  {PREFIX_KEYS}")), "{row:?}");
+        // 120 - 43 = 77 cells: the full list does not fit, the keys do.
+        assert!(cells(&PREFIX_COMMANDS) > 77);
+        assert!(
+            row.ends_with(&format!("  {}", PREFIX_KEYS.as_str())),
+            "{row:?}"
+        );
         assert_eq!(cells(&row), 120);
-        let row = render(&view, 250);
+        let wide = (cells(ARMED) + GAP + cells(&PREFIX_COMMANDS)) as u16;
+        let row = render(&view, wide);
         assert!(row.ends_with("q quit  Esc cancel"), "{row:?}");
         assert!(row.contains("c connect  d disconnect"), "{row:?}");
         assert!(!row.contains("..."), "{row:?}");
@@ -393,34 +412,55 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_lists_come_from_the_command_table() {
+        let table: Vec<String> = COMMANDS
+            .iter()
+            .map(|spec| format!("{} {}", spec.key_text(), spec.label))
+            .collect();
+        assert_eq!(*PREFIX_COMMANDS, table.join("  "));
+        let keys: Vec<String> = COMMANDS.iter().map(|spec| spec.key_text()).collect();
+        assert_eq!(*PREFIX_KEYS, keys.join(" "));
+        assert!(PREFIX_COMMANDS.is_ascii() && PREFIX_KEYS.is_ascii());
+        assert!(PREFIX_COMMANDS.starts_with("c connect  d disconnect  r reconnect  h release"));
+        assert!(PREFIX_COMMANDS.ends_with("q quit  Esc cancel"));
+    }
+
+    #[test]
     fn the_prefix_list_falls_back_to_keys_and_then_to_dots() {
         let mut view = sample(None);
         view.prefix = true;
         let left = cells(ARMED);
-        let keys = cells(PREFIX_KEYS);
-        let full = cells(PREFIX_COMMANDS);
-        assert_eq!((left, keys, full), (43, 31, 146));
+        let keys = cells(&PREFIX_KEYS);
+        let full = cells(&PREFIX_COMMANDS);
+        assert_eq!(left, 43);
+        assert!(keys < full);
         let row = render(&view, (left + 2 + full) as u16);
-        assert_eq!(row, format!("{ARMED}  {PREFIX_COMMANDS}"));
+        assert_eq!(row, format!("{ARMED}  {}", PREFIX_COMMANDS.as_str()));
         let row = render(&view, (left + 1 + full) as u16);
         assert!(row.starts_with("* PREFIX  /dev"), "{row:?}");
-        assert!(row.ends_with(&format!("  {PREFIX_KEYS}")), "{row:?}");
+        assert!(
+            row.ends_with(&format!("  {}", PREFIX_KEYS.as_str())),
+            "{row:?}"
+        );
         // The keys fit exactly beside the left items.
         let row = render(&view, (left + 2 + keys) as u16);
-        assert_eq!(row, format!("{ARMED}  {PREFIX_KEYS}"));
-        let row = render(&view, 80);
-        let pad = " ".repeat(80 - left - keys);
-        assert_eq!(row, format!("{ARMED}{pad}{PREFIX_KEYS}"));
+        assert_eq!(row, format!("{ARMED}  {}", PREFIX_KEYS.as_str()));
+        // Wider than the keys but narrower than the full list: keys, padded.
+        let width = left + 2 + keys + 5;
+        assert!(width < left + 2 + full);
+        let row = render(&view, width as u16);
+        let pad = " ".repeat(width - left - keys);
+        assert_eq!(row, format!("{ARMED}{pad}{}", PREFIX_KEYS.as_str()));
         // One cell short of the keys beside the left items: collapsed.
         let row = render(&view, (left + 1 + keys) as u16);
         assert!(row.starts_with("* PREFIX "), "{row:?}");
         assert!(!row.contains("/dev/ttyUSB0"), "{row:?}");
-        assert!(row.ends_with(PREFIX_KEYS), "{row:?}");
+        assert!(row.ends_with(PREFIX_KEYS.as_str()), "{row:?}");
         // Collapsed rows: exact fit, then cut with dots, then nothing.
-        let row = render(&view, 8 + 2 + 31);
-        assert_eq!(row, format!("* PREFIX  {PREFIX_KEYS}"));
-        let row = render(&view, 8 + 2 + 30);
-        assert_eq!(row, "* PREFIX  c d r b l L s f u e p t ? q...");
+        let row = render(&view, (8 + 2 + keys) as u16);
+        assert_eq!(row, format!("* PREFIX  {}", PREFIX_KEYS.as_str()));
+        let row = render(&view, (8 + 2 + keys - 1) as u16);
+        assert_eq!(row, format!("* PREFIX  {}...", &PREFIX_KEYS[..keys - 4]));
         let row = render(&view, 8 + 2 + 3 - 1);
         assert_eq!(row.trim_end(), "* PREFIX");
     }

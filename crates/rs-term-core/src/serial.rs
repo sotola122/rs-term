@@ -12,12 +12,15 @@ use std::time::Duration;
 use crate::error::PortError;
 
 mod errors;
+mod inuse;
 mod params;
 #[cfg(test)]
 mod tests;
 mod worker;
 
 use errors::{map_open_error, map_serial_error, named};
+pub(crate) use inuse::port_ready;
+pub use inuse::{port_in_use_by_other, InUse};
 pub use params::{
     list_ports, parse_switch, DataBits, Flow, Parity, PortInfo, PortKind, SerialParams, StopBits,
     UsbIdentity,
@@ -25,6 +28,11 @@ pub use params::{
 pub(crate) use worker::{spawn, Channels, Command, WorkerHandle};
 
 pub const READ_TIMEOUT: Duration = Duration::from_millis(20);
+/// How long the port may take no byte of a waiting write before the rest is
+/// dropped and reported. `serialport` has one timeout for reads and writes
+/// (`READ_TIMEOUT`), so a single write never waits longer than that; this is
+/// the limit for many of them in a row (flow control held, device stalled).
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Upper bound of bytes waiting for the port. One `Input` larger than this
 /// is refused as a whole.
 pub const MAX_PENDING: usize = 16 * 1024 * 1024;
@@ -44,6 +52,13 @@ pub(crate) trait PortIo: Send {
         Ok(())
     }
     fn apply(&mut self, params: &SerialParams) -> Result<(), PortError>;
+    /// How long the port may accept no byte of a waiting write.
+    fn write_timeout(&self) -> Duration {
+        WRITE_TIMEOUT
+    }
+    /// Shorten the read timeout to `timeout` (a paced send must wake in time
+    /// for its next byte), or restore the one the port was opened with.
+    fn set_read_timeout(&mut self, _timeout: Option<Duration>) {}
     fn set_break(&mut self, on: bool) -> Result<(), PortError>;
     /// Drive the DTR line. Ports without modem lines may ignore it.
     fn set_dtr(&mut self, _on: bool) -> Result<(), PortError> {
@@ -81,13 +96,18 @@ pub(crate) fn open_port(params: &SerialParams) -> Result<Box<dyn PortIo>, PortEr
     let port = builder
         .open()
         .map_err(|error| map_open_error(&params.path, error))?;
-    let mut io = SerialIo { port };
+    let mut io = SerialIo {
+        port,
+        read_timeout: params.read_timeout,
+    };
     apply_lines(&mut io, params);
     Ok(Box::new(io))
 }
 
 struct SerialIo {
     port: Box<dyn serialport::SerialPort>,
+    /// The timeout the port was opened with.
+    read_timeout: Duration,
 }
 
 impl PortIo for SerialIo {
@@ -95,8 +115,16 @@ impl PortIo for SerialIo {
         self.port.read(buf)
     }
 
+    /// One write is bounded by the port timeout (20 ms): `serialport` waits
+    /// that long for the device to be writable and then fails with
+    /// `TimedOut`.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.port.write(buf)
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        let timeout = timeout.map_or(self.read_timeout, |short| short.min(self.read_timeout));
+        let _ = self.port.set_timeout(timeout);
     }
 
     fn apply(&mut self, params: &SerialParams) -> Result<(), PortError> {

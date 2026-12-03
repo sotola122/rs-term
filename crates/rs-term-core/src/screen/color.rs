@@ -3,13 +3,36 @@
 //! `Term` stores each cell color as a `vte::ansi::Color`; the snapshot
 //! carries a plain enum instead, so the frontend needs no `vte`.
 
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb as VteRgb};
+
+use crate::theme::TerminalPalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb {
     pub r: u8,
     pub g: u8,
     pub b: u8,
+}
+
+impl From<VteRgb> for Rgb {
+    fn from(rgb: VteRgb) -> Self {
+        Self {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+        }
+    }
+}
+
+impl From<Rgb> for VteRgb {
+    fn from(rgb: Rgb) -> Self {
+        Self {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,15 +77,50 @@ pub enum AnsiName {
     DimForeground,
 }
 
-pub(super) fn map_color(color: Color) -> CellColor {
+/// A cell color for the snapshot. A named color whose palette slot has a
+/// dynamic override (OSC 4, 10, 11, 12) is already the override as RGB.
+pub(super) fn map_color(color: Color, colors: &Colors) -> CellColor {
     match color {
-        Color::Spec(rgb) => CellColor::Rgb(Rgb {
-            r: rgb.r,
-            g: rgb.g,
-            b: rgb.b,
-        }),
+        Color::Spec(rgb) => CellColor::Rgb(rgb.into()),
         Color::Indexed(index) => CellColor::Indexed(index),
-        Color::Named(name) => CellColor::Named(map_named(name)),
+        Color::Named(name) => match colors[name] {
+            Some(rgb) => CellColor::Rgb(rgb.into()),
+            None => CellColor::Named(map_named(name)),
+        },
+    }
+}
+
+/// The color of a palette slot (`Term::colors` numbering) when nothing
+/// overrode it: the theme for the named slots, the xterm cube and gray ramp
+/// for the rest. This is what a color query answers.
+pub(super) fn default_rgb(slot: usize, palette: &TerminalPalette) -> Rgb {
+    const BACKGROUND: usize = NamedColor::Background as usize;
+    const CURSOR: usize = NamedColor::Cursor as usize;
+    const DIM_BLACK: usize = NamedColor::DimBlack as usize;
+    match slot {
+        0..=15 => palette.ansi[slot],
+        16..=231 => {
+            let offset = (slot - 16) as u8;
+            let step = |value: u8| if value == 0 { 0 } else { 55 + value * 40 };
+            Rgb {
+                r: step(offset / 36),
+                g: step((offset % 36) / 6),
+                b: step(offset % 6),
+            }
+        }
+        232..=255 => {
+            let level = 8 + (slot - 232) as u8 * 10;
+            Rgb {
+                r: level,
+                g: level,
+                b: level,
+            }
+        }
+        BACKGROUND => palette.background,
+        CURSOR => palette.cursor,
+        DIM_BLACK..=266 => palette.ansi[slot - DIM_BLACK],
+        // The foreground and its bright and dim variants.
+        _ => palette.foreground,
     }
 }
 

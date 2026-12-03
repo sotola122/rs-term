@@ -179,3 +179,101 @@ fn access_denied_is_detected_by_code_not_text() {
 fn a_missing_windows_port_is_not_probed_as_busy() {
     assert!(!probe_access_denied("COM77"));
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_cannot_tell_who_holds_a_port() {
+    assert_eq!(port_in_use_by_other("COM77"), InUse::Unknown);
+}
+
+#[cfg(target_os = "linux")]
+mod in_use_scan {
+    use std::fs::{self, File};
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    use super::super::inuse::scan_proc;
+    use super::super::{port_in_use_by_other, InUse};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rs-term-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_scan_finds_a_holder_other_than_our_own_pid() {
+        let dir = scratch("inuse-fake");
+        let device = dir.join("ttyFAKE0");
+        File::create(&device).unwrap();
+        let other = dir.join("other");
+        File::create(&other).unwrap();
+        // pid 100 holds the device, 200 holds another file, 300 has no
+        // readable fd directory, and `self` is not a process.
+        let proc_root = dir.join("proc");
+        for (pid, held) in [("100", Some(&device)), ("200", Some(&other)), ("300", None)] {
+            fs::create_dir_all(proc_root.join(pid)).unwrap();
+            if let Some(held) = held {
+                fs::create_dir_all(proc_root.join(pid).join("fd")).unwrap();
+                symlink(held, proc_root.join(pid).join("fd").join("3")).unwrap();
+            }
+        }
+        fs::create_dir_all(proc_root.join("self").join("fd")).unwrap();
+        symlink(&device, proc_root.join("self").join("fd").join("3")).unwrap();
+
+        assert_eq!(scan_proc(&proc_root, &device, 999), InUse::Busy);
+        assert_eq!(
+            scan_proc(&proc_root, &device, 100),
+            InUse::Free,
+            "our own pid"
+        );
+        assert_eq!(scan_proc(&proc_root, &dir.join("nobody"), 999), InUse::Free);
+        assert_eq!(
+            scan_proc(&dir.join("missing"), &device, 999),
+            InUse::Unknown
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_real_process_holding_the_file_makes_it_busy() {
+        let dir = scratch("inuse-real");
+        let held = dir.join("held");
+        let nobody = dir.join("nobody");
+        let own = File::create(&held).unwrap();
+        File::create(&nobody).unwrap();
+        let held_path = held.to_str().unwrap();
+        let nobody_path = nobody.to_str().unwrap();
+
+        // Our own handle does not count, and nobody holds the other file.
+        assert_eq!(port_in_use_by_other(held_path), InUse::Free);
+        assert_eq!(port_in_use_by_other(nobody_path), InUse::Free);
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::from(File::open(&held).unwrap()))
+            .spawn()
+            .unwrap();
+        let while_held = port_in_use_by_other(held_path);
+        let other_file = port_in_use_by_other(nobody_path);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(while_held, InUse::Busy);
+        assert_eq!(other_file, InUse::Free);
+        assert_eq!(
+            port_in_use_by_other(held_path),
+            InUse::Free,
+            "released again"
+        );
+
+        drop(own);
+        let missing = dir.join("missing");
+        assert_eq!(
+            port_in_use_by_other(missing.to_str().unwrap()),
+            InUse::Unknown
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

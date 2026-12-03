@@ -1,6 +1,7 @@
 //! Full-screen layout: terminal grid, one status line, modal dialogs.
 
 use std::num::NonZeroU16;
+use std::sync::LazyLock;
 
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -13,27 +14,25 @@ use rs_term_core::{
 };
 
 use crate::app::{App, ModalBody};
+use crate::keys::command_help;
 use crate::status::{status_line, ELLIPSIS};
 
-pub const HELP: &str = "Prefix key (default Ctrl+A), then:
+/// The help overlay. The command lines come from the command table.
+pub static HELP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "Prefix key (default Ctrl+A), then:
 
-  c  connect          d  disconnect       r  reconnect
-  b  break (250 ms)
-  l  log (start)      L  stop log
-  s  send (a string)  f  file (send a file)
-  u  baud             e  encoding
-  p  paste (clipboard); Shift+Insert does it without the prefix
-  t  theme (pick one)
-  ?  help             q  quit
-  Prefix again        send the prefix's control byte
-  Esc                 cancel
+{}  Prefix again  send the prefix's control byte
 
 Scrolling   mouse wheel, PgUp / PgDn; Enter jumps to the latest output
 Copy        drag (OSC 52, and the clipboard when it can be opened)
 Ctrl+C goes to the port; it does not quit. Quit with the prefix, then q.
 
 Esc closes this (Up / Down scroll on a small screen)
-";
+",
+        command_help()
+    )
+});
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -297,7 +296,7 @@ fn fit_tail(text: &str, width: usize) -> String {
 /// line count plus border, both clamped to the area. The second value is how
 /// many help lines are visible.
 pub fn help_geometry(area: Rect) -> (Rect, usize) {
-    let text = Text::from(HELP);
+    let text = Text::from(HELP.as_str());
     let width = text.lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4;
     let height = text.lines.len() as u16 + 2;
     let rect = centered(area, width, height);
@@ -314,7 +313,7 @@ fn draw_help(frame: &mut Frame, scroll: usize, palette: &TerminalPalette) {
     let (area, _) = help_geometry(frame.area());
     let scroll = scroll.min(help_max_scroll(frame.area())) as u16;
     frame.render_widget(Clear, area);
-    let paragraph = Paragraph::new(HELP)
+    let paragraph = Paragraph::new(HELP.as_str())
         .block(
             Block::bordered()
                 .title("Help")
@@ -383,8 +382,8 @@ mod tests {
     }
 
     #[test]
-    fn help_shows_every_line_at_80x24() {
-        let screen = render_help(80, 24, 0);
+    fn help_shows_every_line_on_a_tall_screen() {
+        let screen = render_help(80, 40, 0);
         for line in HELP.lines().filter(|line| !line.trim().is_empty()) {
             assert!(
                 screen.iter().any(|row| row.contains(line.trim_end())),
@@ -403,7 +402,7 @@ mod tests {
         assert!(!top.iter().any(|row| row.contains("Esc closes")));
         let bottom = render_help(80, 10, max + 5);
         assert!(bottom.iter().any(|row| row.contains("Esc closes")));
-        assert_eq!(help_max_scroll(Rect::new(0, 0, 80, 24)), 0);
+        assert_eq!(help_max_scroll(Rect::new(0, 0, 80, 40)), 0);
     }
 
     #[test]

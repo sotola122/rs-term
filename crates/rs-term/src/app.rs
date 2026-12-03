@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rs_term_core::{
-    default_palette, log_dir_from_env, palette_by_name, suggested_log_path, EventRx, Input,
-    IoEvent, KeyInput, LogCommand, LogEncoding, LogSession, LogTarget, Message, OpenedPort,
+    default_palette, palette_by_name, EventRx, Input, IoEvent, KeyInput, Message, OpenedPort,
     ScreenConfig, Session, SessionConfig, Settings, TerminalPalette, MAX_PENDING,
 };
 
@@ -18,16 +17,23 @@ use crate::keys::{self, Action, Command, Focus, Prefix};
 use crate::status::StatusView;
 
 mod connect;
+mod control;
 mod format;
+mod log;
+mod macros;
 mod modal;
 mod mouse;
+mod persist;
+mod search;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod toggles;
+mod transfer;
 
 use format::{frame_text, link_state, log_word, pasted_text, too_large};
 pub use modal::{Modal, ModalBody};
-use settings::{combine_startup, load_settings, params_from};
+use settings::{apply_cli, combine_startup, load_settings, params_from};
 
 const BREAK_HOLD: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET: usize = 512 * 1024;
@@ -37,7 +43,11 @@ pub struct App {
     session: Session,
     events: Option<EventRx>,
     opening: Option<Receiver<OpenedPort>>,
+    /// The effective configuration: the settings file with the command-line
+    /// options and the changes made while running put over it.
     settings: Settings,
+    /// The settings file in use (`--config`, else the default path).
+    settings_path: Option<PathBuf>,
     palette: TerminalPalette,
     prefix: Prefix,
     prefix_armed: bool,
@@ -61,29 +71,38 @@ pub struct App {
 
 impl App {
     pub fn new(cli: Cli) -> Self {
-        let (settings, load_note) = load_settings();
-        Self::with_settings(cli, settings, load_note)
+        let loaded = load_settings(cli.config.as_deref());
+        Self::build(cli, loaded.settings, loaded.note, loaded.path)
     }
 
+    #[cfg(test)]
     fn with_settings(cli: Cli, settings: Settings, load_note: Option<String>) -> Self {
-        let encoding = cli.encoding.unwrap_or(settings.encoding);
-        let palette = palette_by_name(cli.theme.unwrap_or(&settings.terminal.palette))
-            .unwrap_or_else(default_palette);
+        Self::build(cli, settings, load_note, None)
+    }
+
+    /// `settings` come from the file; the command-line options are put over
+    /// them here, so `self.settings` is the effective configuration.
+    fn build(
+        cli: Cli,
+        mut settings: Settings,
+        load_note: Option<String>,
+        settings_path: Option<PathBuf>,
+    ) -> Self {
+        apply_cli(&mut settings, &cli);
+        let palette = palette_by_name(&settings.terminal.palette).unwrap_or_else(default_palette);
         let mut session = Session::new(SessionConfig {
             screen: ScreenConfig {
                 columns: settings.terminal.columns,
                 rows: settings.terminal.rows,
                 scrollback: settings.terminal.scrollback,
             },
-            encoding,
+            encoding: settings.encoding,
             newline: settings.newline,
             local_echo: settings.terminal.local_echo,
-            ambiguous_wide: cli
-                .ambiguous_width
-                .unwrap_or(settings.terminal.ambiguous_width)
-                .resolve(),
+            ambiguous_wide: settings.terminal.ambiguous_width.resolve(),
+            ..SessionConfig::default()
         });
-        let params = params_from(&settings, &cli, cli.port.clone().unwrap_or_default());
+        let params = params_from(&settings, cli.port.clone().unwrap_or_default());
         let _ = session.set_serial_params(params.clone());
         let mut startup = Vec::new();
         if let Some(note) = load_note {
@@ -94,6 +113,7 @@ impl App {
             events: None,
             opening: None,
             settings,
+            settings_path,
             palette,
             prefix: cli.prefix,
             prefix_armed: false,
@@ -114,6 +134,9 @@ impl App {
         if let Some(path) = cli.log {
             startup.push(app.start_log(path));
         }
+        if let Some(path) = cli.log_binary {
+            startup.push(app.start_binary_log(path));
+        }
         app.startup = combine_startup(startup);
         if let Some(message) = &app.startup {
             app.session.set_message(message.clone());
@@ -122,6 +145,12 @@ impl App {
             app.open_picker();
         } else {
             app.start_connect(params);
+        }
+        if let Some(path) = cli.macro_file {
+            app.run_macro_file(path);
+        }
+        if !app.settings.control.name.is_empty() {
+            app.open_control(app.settings.control.name.clone());
         }
         app
     }
@@ -298,50 +327,37 @@ impl App {
                 self.session.set_message(Message::info("Disconnected"));
             }
             Command::Reconnect => self.reconnect(),
+            Command::Release => self.release_port_command(),
             Command::Break => self.send_input(Input::Break { hold: BREAK_HOLD }),
             Command::LogStart => self.ask_log(),
+            Command::LogBinary => self.start_binary_log_command(),
             Command::LogStop => self.stop_log(),
             Command::SendString => self.open_text(Modal::SendString, String::new()),
             Command::SendFile => self.open_text(Modal::SendFile, String::new()),
+            Command::Transfer => self.transfer_command(),
+            Command::Macro => self.macro_command(),
             Command::Baud => {
                 self.open_text(Modal::Baud, self.session.params().baud_rate.to_string())
             }
             Command::Encoding => {
                 self.open_text(Modal::Encoding, self.session.encoding().token().into())
             }
+            Command::LocalEcho => self.toggle_local_echo(),
+            Command::RxNewline => self.cycle_rx_newline(),
+            Command::TxNewline => self.cycle_tx_newline(),
+            Command::Paste => self.paste_clipboard(),
+            Command::Theme => self.open_theme_picker(),
+            Command::SaveSettings => self.save_settings_command(),
+            Command::Search => self.search_command(),
             Command::Help => {
                 self.help = true;
                 self.help_scroll = 0;
             }
             Command::Quit => self.quit = true,
-            Command::Paste => self.paste_clipboard(),
-            Command::Theme => self.open_theme_picker(),
             Command::Cancel => {
                 self.prefix_armed = false;
                 self.help = false;
             }
-        }
-    }
-
-    fn ask_log(&mut self) {
-        if matches!(self.session.log_state(), LogSession::Running(_)) {
-            self.session
-                .set_message(Message::error("Already logging; stop logging first"));
-            return;
-        }
-        let dir = log_dir_from_env(&self.settings.log.directory);
-        let path = suggested_log_path(
-            &dir,
-            &self.settings.log.name_template,
-            &self.session.params().path,
-        );
-        self.open_text(Modal::LogPath, path.display().to_string());
-    }
-
-    fn stop_log(&mut self) {
-        match self.session.log(LogCommand::Stop) {
-            Ok(()) => self.session.set_message(Message::info("Log stopped")),
-            Err(error) => self.session.set_message(Message::error(error.to_string())),
         }
     }
 
@@ -351,27 +367,6 @@ impl App {
             None => self
                 .session
                 .set_message(Message::error("Cannot read the clipboard")),
-        }
-    }
-
-    /// Starts the text log and reports the outcome; the caller shows it.
-    fn start_log(&mut self, path: PathBuf) -> Message {
-        let path_text = path.display().to_string();
-        let result = self.session.log(LogCommand::Start(LogTarget::Text {
-            path,
-            append: false,
-            rotate: rs_term_core::Rotate {
-                max_bytes: self.settings.log.rotate_bytes,
-                keep: self.settings.log.rotate_keep,
-            },
-            encoding: LogEncoding::Utf8,
-            plain: true,
-            bom: false,
-            timestamp: None,
-        }));
-        match result {
-            Ok(()) => Message::info(format!("Log started: {path_text}")),
-            Err(error) => Message::error(error.to_string()),
         }
     }
 

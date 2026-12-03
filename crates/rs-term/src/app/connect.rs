@@ -37,6 +37,13 @@ impl App {
         self.start_connect(params);
     }
 
+    /// Prefix `h`: hands the port to another program and reopens it once it
+    /// is free again.
+    pub(super) fn release_port_command(&mut self) {
+        self.session
+            .set_message(Message::warn("Not available yet: release port"));
+    }
+
     pub(super) fn disconnect(&mut self) {
         self.session.disconnect();
         self.events = None;
@@ -110,9 +117,11 @@ impl App {
         let mut params = self.session.params().clone();
         params.baud_rate = baud;
         match self.session.set_serial_params(params) {
-            Ok(()) => self
-                .session
-                .set_message(Message::info(baud_changed_text(baud))),
+            Ok(()) => {
+                self.settings.serial.baud_rate = baud;
+                self.session
+                    .set_message(Message::info(baud_changed_text(baud)));
+            }
             Err(error) => self.session.set_message(Message::error(error.to_string())),
         }
     }

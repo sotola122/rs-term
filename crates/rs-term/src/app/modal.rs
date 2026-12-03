@@ -247,6 +247,7 @@ impl App {
             },
             Modal::Theme => {
                 self.theme_before = None;
+                self.settings.terminal.palette = self.palette.name.to_string();
                 self.close_modal();
                 self.session
                     .set_message(Message::info(format!("Theme: {}", self.palette.name)));
@@ -255,6 +256,7 @@ impl App {
                 Ok(encoding) => {
                     self.close_modal();
                     self.session.set_encoding(encoding);
+                    self.settings.encoding = encoding;
                     let label = self.session.encoding().label();
                     self.session
                         .set_message(Message::info(format!("Encoding set to {label}")));
