@@ -11,4 +11,10 @@ impl App {
             "Not available yet: control endpoint {name}"
         )));
     }
+
+    /// Serves the control endpoint once per loop with the text received
+    /// since the last loop. True when the screen should be redrawn.
+    pub(super) fn control_tick(&mut self, _received: &str) -> bool {
+        false
+    }
 }

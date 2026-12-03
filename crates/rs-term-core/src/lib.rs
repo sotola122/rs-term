@@ -10,6 +10,7 @@ mod screen;
 mod serial;
 mod session;
 mod theme;
+mod transfer;
 
 pub use codec::{Newline, ReceiveNewline, SessionEncoding, TransmitNewline};
 pub use config::{
@@ -44,3 +45,4 @@ pub use session::{
     MouseReport, OpenedPort, PendingOpen, ReconnectPolicy, ScreenConfig, Session, SessionConfig,
     Severity, WaitReason,
 };
+pub use transfer::{Protocol, Transfer, TransferJob, TransferProgress, TransferStatus};

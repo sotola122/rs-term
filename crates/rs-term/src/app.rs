@@ -235,10 +235,14 @@ impl App {
             self.session.tick();
             self.last_tick = Instant::now();
         }
-        let any = match self.events.as_mut() {
+        let mut any = match self.events.as_mut() {
             Some(events) => self.session.poll_events(events, DRAIN_BUDGET),
             None => false,
         };
+        any |= self.transfer_tick();
+        let text = self.session.take_rx_text();
+        any |= self.macro_tick(&text);
+        any |= self.control_tick(&text);
         self.poll_reopen();
         any
     }

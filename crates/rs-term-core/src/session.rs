@@ -27,7 +27,7 @@ use crate::codec::{self, Newline, PastePiece, SessionEncoding};
 use crate::config::BackspaceKey;
 use crate::error::{LogError, OpenError, PortError, SessionError};
 use crate::log::{LogCommand, LogEngine, LogSession};
-use crate::screen::{DeviceEvents, Screen, ScreenSnapshot, TermModes};
+use crate::screen::{DeviceEvents, Screen, ScreenSnapshot, TermModes, TextAtom};
 #[cfg(test)]
 use crate::serial::PortIo;
 use crate::serial::{self, Command, SerialParams, WorkerHandle};
@@ -154,6 +154,10 @@ pub struct Session {
     recovery: Recovery,
     /// Title, bell and clipboard events since `take_device_events`.
     device: DeviceEvents,
+    /// Decoded received text for `take_rx_text`, while the tap is on.
+    rx_tap: Option<String>,
+    /// Raw received bytes for `take_raw_rx`, while a transfer owns the line.
+    raw_capture: Option<Vec<u8>>,
 }
 
 impl Session {
@@ -188,7 +192,35 @@ impl Session {
             tx_bytes: Arc::new(AtomicU64::new(0)),
             recovery: Recovery::default(),
             device: DeviceEvents::default(),
+            rx_tap: None,
+            raw_capture: None,
         }
+    }
+
+    /// Collect the decoded received text for `take_rx_text` (macros and the
+    /// control endpoint read it). Off drops what was collected.
+    pub fn set_rx_tap(&mut self, on: bool) {
+        self.rx_tap = on.then(String::new);
+    }
+
+    /// Text received since the last call while the tap is on.
+    pub fn take_rx_text(&mut self) -> String {
+        self.rx_tap.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// While on, received bytes bypass the screen and the text log and are
+    /// kept for `take_raw_rx` (a file transfer owns the line). The binary log
+    /// and the RX counter still see them. Off drops what was kept.
+    pub fn set_raw_capture(&mut self, on: bool) {
+        self.raw_capture = on.then(Vec::new);
+    }
+
+    /// Bytes received since the last call while raw capture is on.
+    pub fn take_raw_rx(&mut self) -> Vec<u8> {
+        self.raw_capture
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub fn rx_bytes(&self) -> u64 {
@@ -423,9 +455,22 @@ impl Session {
     pub fn apply_rx(&mut self, bytes: &[u8]) {
         self.rx_bytes = self.rx_bytes.saturating_add(bytes.len() as u64);
         self.log.record_binary(bytes);
+        if let Some(raw) = self.raw_capture.as_mut() {
+            raw.extend_from_slice(bytes);
+            return;
+        }
         let mut outcome = self.screen.apply_bytes(bytes);
         self.device.absorb(&mut outcome);
         self.log.record_text(&outcome.text);
+        if let Some(tap) = self.rx_tap.as_mut() {
+            tap.extend(outcome.text.iter().filter_map(|atom| match atom {
+                TextAtom::Char(ch) => Some(*ch),
+                TextAtom::Cr => Some('\r'),
+                TextAtom::Lf => Some('\n'),
+                TextAtom::Tab => Some('\t'),
+                TextAtom::Bs => None,
+            }));
+        }
         self.route_outcome(outcome.notes, outcome.replies, false);
     }
 

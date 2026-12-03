@@ -1,0 +1,72 @@
+//! File transfers over the serial line: XMODEM (checksum, CRC, 1K),
+//! YMODEM (batch) and ZMODEM.
+//!
+//! Every protocol is a state machine without I/O on the line: the frontend
+//! turns on `Session::set_raw_capture`, feeds the received bytes in, writes
+//! `take_output` to the port, and calls `poll` for timers. Files are read
+//! and written by the protocol itself.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+mod xmodem;
+mod ymodem;
+mod zmodem;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// 128-byte blocks; the receiver picks checksum or CRC.
+    Xmodem,
+    /// 1024-byte blocks with CRC.
+    Xmodem1k,
+    Ymodem,
+    Zmodem,
+}
+
+/// What to transfer. XMODEM sends exactly one file and receives into one
+/// named file; YMODEM and ZMODEM carry names, so they receive into a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferJob {
+    Send {
+        files: Vec<PathBuf>,
+    },
+    /// `target` is a file for XMODEM and a directory for YMODEM / ZMODEM.
+    Receive {
+        target: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferProgress {
+    /// The file being transferred, as the protocol names it.
+    pub file: String,
+    /// Bytes of that file done.
+    pub bytes: u64,
+    /// Its size, when known.
+    pub total: Option<u64>,
+    /// Files finished so far.
+    pub files_done: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferStatus {
+    Running,
+    /// Finished; the text sums it up for the status line.
+    Done(String),
+    /// Ended with an error or a cancel from either side.
+    Failed(String),
+}
+
+/// One running transfer.
+pub trait Transfer: Send {
+    /// Bytes received from the port.
+    fn feed(&mut self, bytes: &[u8], now: Instant);
+    /// Run timers (timeouts, retries) and report where the transfer is.
+    fn poll(&mut self, now: Instant) -> TransferStatus;
+    /// Bytes to write to the port since the last call.
+    fn take_output(&mut self) -> Vec<u8>;
+    fn progress(&self) -> TransferProgress;
+    /// Stop: queue the protocol's cancel sequence; the next `poll` reports
+    /// `Failed`.
+    fn cancel(&mut self);
+}

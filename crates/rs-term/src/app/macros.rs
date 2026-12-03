@@ -20,4 +20,10 @@ impl App {
             path.display()
         )));
     }
+
+    /// Feeds the running macro the text received since the last loop. True
+    /// when the screen should be redrawn.
+    pub(super) fn macro_tick(&mut self, _received: &str) -> bool {
+        false
+    }
 }

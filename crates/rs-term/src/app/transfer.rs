@@ -10,4 +10,10 @@ impl App {
         self.session
             .set_message(Message::warn("Not available yet: file transfer"));
     }
+
+    /// Runs the active transfer, if any, once per loop. True when the screen
+    /// should be redrawn.
+    pub(super) fn transfer_tick(&mut self) -> bool {
+        false
+    }
 }
