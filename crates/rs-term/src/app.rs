@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rs_term_core::{
     default_palette, palette_by_name, EventRx, Input, IoEvent, KeyInput, Message, OpenedPort,
-    ScreenConfig, Session, SessionConfig, Settings, TerminalPalette, MAX_PENDING,
+    ReconnectPolicy, ScreenConfig, Session, SessionConfig, Settings, TerminalPalette,
+    MAX_PENDING,
 };
 
 use crate::cli::Cli;
@@ -100,7 +101,12 @@ impl App {
             newline: settings.newline,
             local_echo: settings.terminal.local_echo,
             ambiguous_wide: settings.terminal.ambiguous_width.resolve(),
-            ..SessionConfig::default()
+            backspace: settings.terminal.backspace,
+            palette: palette.clone(),
+        });
+        session.set_reconnect(ReconnectPolicy {
+            enabled: settings.serial.reconnect,
+            interval: Duration::from_millis(settings.serial.reconnect_interval_ms),
         });
         let params = params_from(&settings, cli.port.clone().unwrap_or_default());
         let _ = session.set_serial_params(params.clone());
