@@ -56,9 +56,10 @@ fn list() -> i32 {
 
 fn request(name: &str, line: &str) -> i32 {
     let stream = match Endpoint::named(name).and_then(|endpoint| {
-        endpoint
-            .connect()
-            .map_err(|error| format!("Cannot connect to {name} (OS: {error})"))
+        endpoint.connect().map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => format!("Endpoint {name} is busy"),
+            _ => format!("Cannot connect to {name} (OS: {error})"),
+        })
     }) {
         Ok(stream) => stream,
         Err(message) => return fail(USAGE, &message),

@@ -5,10 +5,16 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use interprocess::local_socket::traits::Stream as _;
+use std::time::Duration;
+
 use interprocess::local_socket::{
     GenericFilePath, Listener, ListenerOptions, Name, Stream, ToFsName,
 };
+
+/// How long `connect` waits for a pipe whose instances are all taken.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long `list` waits for each endpoint before it counts as not live.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Most characters of an endpoint name.
 const MAX_NAME: usize = 64;
@@ -77,10 +83,18 @@ impl Endpoint {
         self.path.as_path().to_fs_name::<GenericFilePath>()
     }
 
-    /// Connects to the endpoint. On Windows the pipe's server must run as
-    /// the current user.
+    /// Connects to the endpoint, waiting at most `CONNECT_TIMEOUT` for a
+    /// busy one. On Windows the pipe's server must run as the current user.
     pub fn connect(&self) -> io::Result<Stream> {
-        let stream = Stream::connect(self.name()?)?;
+        self.connect_within(CONNECT_TIMEOUT)
+    }
+
+    /// `connect` that waits at most `timeout` for a server that does not
+    /// take the connection (a pipe has only the instances its server made;
+    /// without a free one the wait ends in `ErrorKind::TimedOut`). A Unix
+    /// socket queues the connection at once, so `timeout` has no effect there.
+    pub fn connect_within(&self, timeout: Duration) -> io::Result<Stream> {
+        let stream = platform::dial(self, timeout)?;
         platform::verify(&stream)?;
         Ok(stream)
     }
@@ -108,8 +122,11 @@ impl Endpoint {
     }
 
     fn recover(&self, error: io::Error) -> Result<Listener, BindError> {
-        if self.connect().is_ok() {
-            return Err(BindError::InUse);
+        // A server too busy to take the connection is still a live one.
+        match self.connect() {
+            Ok(_) => return Err(BindError::InUse),
+            Err(busy) if busy.kind() == io::ErrorKind::TimedOut => return Err(BindError::InUse),
+            Err(_) => {}
         }
         if error.kind() == io::ErrorKind::AddrInUse && platform::remove_stale(&self.path)? {
             return self.create().map_err(BindError::Io);
@@ -137,7 +154,8 @@ pub fn interrupt(stream: &Stream) {
     platform::interrupt(stream);
 }
 
-/// The names of the live endpoints, sorted.
+/// The names of the live endpoints, sorted. An endpoint that does not answer
+/// within `PROBE_TIMEOUT` is left out.
 pub fn list() -> io::Result<Vec<String>> {
     let mut names = platform::list()?;
     names.sort();
@@ -161,10 +179,12 @@ mod platform {
         DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
     };
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
+    use interprocess::local_socket::traits::Stream as _;
     use interprocess::local_socket::{ListenerOptions, Stream};
 
-    use super::{valid_name, Endpoint};
+    use super::{valid_name, Endpoint, PROBE_TIMEOUT};
 
     const SUFFIX: &str = ".sock";
 
@@ -257,6 +277,12 @@ mod platform {
         }
     }
 
+    /// A Unix socket connect does not wait for the server, so `_timeout` is
+    /// unused.
+    pub fn dial(endpoint: &Endpoint, _timeout: Duration) -> io::Result<Stream> {
+        Stream::connect(endpoint.name()?)
+    }
+
     pub fn verify(_stream: &Stream) -> io::Result<()> {
         Ok(())
     }
@@ -284,7 +310,11 @@ mod platform {
             let Some(name) = file.to_str().and_then(|file| file.strip_suffix(SUFFIX)) else {
                 continue;
             };
-            if valid_name(name) && Endpoint::at(entry.path()).connect().is_ok() {
+            if valid_name(name)
+                && Endpoint::at(entry.path())
+                    .connect_within(PROBE_TIMEOUT)
+                    .is_ok()
+            {
                 names.push(name.to_string());
             }
         }
@@ -297,11 +327,15 @@ mod platform {
     use std::io;
     use std::os::windows::io::{AsHandle, AsRawHandle};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use interprocess::local_socket::traits::StreamCommon;
     use interprocess::local_socket::{ListenerOptions, Stream};
     use interprocess::os::windows::local_socket::ListenerOptionsExt;
+    use interprocess::os::windows::named_pipe::local_socket::Stream as PipeSocket;
+    use interprocess::os::windows::named_pipe::{pipe_mode, DuplexPipeStream};
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    use interprocess::ConnectWaitMode;
     use widestring::U16CString;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
@@ -312,7 +346,7 @@ mod platform {
     };
     use windows_sys::Win32::System::IO::CancelIoEx;
 
-    use super::{valid_name, Endpoint};
+    use super::{valid_name, Endpoint, PROBE_TIMEOUT};
 
     const PREFIX: &str = "rs-term-";
     const PIPES: &str = r"\\.\pipe\";
@@ -360,6 +394,17 @@ mod platform {
         // SAFETY: the handle is open for as long as `stream` is borrowed; a
         // null `OVERLAPPED` cancels every request on it.
         unsafe { CancelIoEx(handle, std::ptr::null()) };
+    }
+
+    /// Opens the pipe without the unbounded wait of `Stream::connect`: when
+    /// no instance is free, `WaitNamedPipeW` waits up to `timeout` in total
+    /// and the connect then fails with `ErrorKind::TimedOut`.
+    pub fn dial(endpoint: &Endpoint, timeout: Duration) -> io::Result<Stream> {
+        let pipe = DuplexPipeStream::<pipe_mode::Bytes>::connect_by_path_with_wait_mode(
+            endpoint.path.as_path(),
+            ConnectWaitMode::Timeout(timeout),
+        )?;
+        Ok(Stream::from(PipeSocket::from(pipe)))
     }
 
     /// Refuses a pipe whose server process runs as another user, so a pipe
@@ -444,7 +489,9 @@ mod platform {
             let Some(name) = file.to_str().and_then(|file| file.strip_prefix(PREFIX)) else {
                 continue;
             };
-            if valid_name(name) && Endpoint::named(name).is_ok_and(|e| e.connect().is_ok()) {
+            if valid_name(name)
+                && Endpoint::named(name).is_ok_and(|e| e.connect_within(PROBE_TIMEOUT).is_ok())
+            {
                 names.push(name.to_string());
             }
         }
@@ -496,14 +543,41 @@ mod tests {
         assert_eq!(path, PathBuf::from(r"\\.\pipe\rs-term-bench1"));
     }
 
+    /// A pipe whose server accepts, as `Host` does: each connection gets a
+    /// new instance, so the next client finds one free.
     #[cfg(windows)]
     #[test]
     fn a_pipe_served_by_this_user_connects_and_is_listed() {
         let name = format!("owner-check-{}", std::process::id());
         let endpoint = Endpoint::named(&name).unwrap();
-        let (_listener, claim) = endpoint.listen().unwrap();
-        assert!(endpoint.connect().is_ok());
+        let host = crate::control::Host::start(endpoint.clone()).unwrap();
+        drop(endpoint.connect().unwrap());
         assert!(list().unwrap().contains(&name));
+        drop(host);
+    }
+
+    /// A pipe nobody accepts from has one instance, and a client holds it.
+    #[cfg(windows)]
+    #[test]
+    fn a_busy_pipe_fails_to_connect_in_time_and_is_not_listed() {
+        use std::time::Instant;
+
+        let name = format!("busy-check-{}", std::process::id());
+        let endpoint = Endpoint::named(&name).unwrap();
+        let (_listener, claim) = endpoint.listen().unwrap();
+        let _taken = endpoint.connect().unwrap();
+
+        let started = Instant::now();
+        let error = endpoint
+            .connect_within(Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Each other `rs-term-*` pipe on the machine may take a probe too.
+        let started = Instant::now();
+        assert!(!list().unwrap().contains(&name));
+        assert!(started.elapsed() < Duration::from_secs(30));
         endpoint.release(&claim);
     }
 }

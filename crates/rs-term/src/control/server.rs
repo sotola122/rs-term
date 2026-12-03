@@ -274,7 +274,9 @@ impl Drop for Host {
         // Requests nobody will answer: dropping them ends their clients' wait.
         drop(mem::replace(&mut self.jobs, mpsc::channel().1));
         // `accept` blocks, so a connection wakes the thread to see the flag.
-        let _ = self.endpoint.connect();
+        // A pipe with no free instance is not waited for past the shutdown
+        // bound.
+        let _ = self.endpoint.connect_within(SHUTDOWN_WAIT);
         self.endpoint.release(&self.claim);
         if let Some(accept) = self.accept.take() {
             while !accept.is_finished() && Instant::now() < deadline {

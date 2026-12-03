@@ -335,7 +335,7 @@ rs-term ctl NAME REQUEST...
 rs-term ctl --list
 ```
 
-`rs-term ctl` joins the arguments after `NAME` with spaces into one request line, sends it and prints the payload of the reply to stdout. The exit status is `0` for `ok`, `1` for `err` (the message goes to stderr) and `2` for a usage or connect error. `--list` prints the live endpoints, one name per line. On Windows `rs-term ctl` talks only to a pipe whose server process runs as the current user, and `--list` shows only those.
+`rs-term ctl` joins the arguments after `NAME` with spaces into one request line, sends it and prints the payload of the reply to stdout. The exit status is `0` for `ok`, `1` for `err` (the message goes to stderr) and `2` for a usage or connect error. `--list` prints the live endpoints, one name per line. On Windows `rs-term ctl` talks only to a pipe whose server process runs as the current user, and `--list` shows only those. A Windows pipe with no free instance is waited for up to 2 seconds by a request (`Endpoint NAME is busy`, exit status `2`) and up to 0.25 seconds per pipe by `--list`, which then leaves it out.
 
 ```sh
 rs-term /dev/ttyUSB0 --control bench1      # in one pane
