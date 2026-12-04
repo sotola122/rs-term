@@ -2434,6 +2434,20 @@ fn utf8_mouse_reports_reach_position_2015() {
 }
 
 #[test]
+fn a_position_beyond_the_integer_range_saturates_instead_of_overflowing() {
+    use crate::screen::MouseEncoding::{Default as Legacy, Sgr, Utf8};
+    use crate::screen::MouseMode::Normal;
+    let press = MouseKind::Press(MouseButton::Left);
+    let huge = mouse(press, usize::MAX, usize::MAX);
+    assert_eq!(
+        encode_mouse(huge, &modes(Normal, Sgr)),
+        Some(format!("\x1b[<0;{0};{0}M", usize::MAX).into_bytes())
+    );
+    assert_eq!(encode_mouse(huge, &modes(Normal, Legacy)), None);
+    assert_eq!(encode_mouse(huge, &modes(Normal, Utf8)), None);
+}
+
+#[test]
 fn the_mouse_mode_decides_which_events_are_reported() {
     use crate::screen::MouseEncoding::Sgr;
     use crate::screen::MouseMode::{AnyEvent, ButtonEvent, Normal, Off, X10};

@@ -1,0 +1,77 @@
+name: lean
+
+# The Lean 4 models in formal/ (ZDLE escaping, XMODEM stop-and-wait, the
+# session link state machine): proofs, the axiom check, the committed
+# conformance vectors, and the Rust tests that read them.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - formal/**
+      - .github/workflows/lean.yml
+      - crates/rs-term-core/src/lean_json.rs
+      - crates/rs-term-core/src/transfer/lean_vectors.rs
+      - crates/rs-term-core/src/transfer/sender.rs
+      - crates/rs-term-core/src/transfer/receiver.rs
+      - crates/rs-term-core/src/transfer/block.rs
+      - crates/rs-term-core/src/transfer/zmodem/frame.rs
+      - crates/rs-term-core/src/transfer/zmodem/lean_vectors.rs
+      - crates/rs-term-core/src/session.rs
+      - crates/rs-term-core/src/session/link.rs
+      - crates/rs-term-core/src/session/lean_vectors.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  proofs:
+    name: proofs and vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # The build itself fails on a declaration that needs more than Lean's
+      # core axioms (Formal/Axioms.lean); this also catches the words in
+      # files the library does not import.
+      - name: No sorry, admit, native_decide or axiom
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rnwE 'sorry|admit|native_decide' --include='*.lean' formal; then
+            echo "::error::formal/ must not use sorry, admit or native_decide"
+            exit 1
+          fi
+          if grep -rnE '^\s*(private\s+)?axiom\s' --include='*.lean' formal; then
+            echo "::error::formal/ must not add axioms"
+            exit 1
+          fi
+      - uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: formal
+          auto-config: false
+          build: true
+          test: false
+          lint: false
+          # Replays every declaration in the kernel a second time.
+          leanchecker: true
+      - name: Regenerate the vectors
+        working-directory: formal
+        run: lake exe vectors
+      - name: The committed vectors are current
+        run: git diff --exit-code -- formal/vectors
+
+  conformance:
+    name: Rust against the vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Conformance tests
+        run: cargo test --locked -p rs-term-core --lib lean_vectors

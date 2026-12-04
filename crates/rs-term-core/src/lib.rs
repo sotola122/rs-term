@@ -15,8 +15,12 @@ mod transfer;
 
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
+#[cfg(test)]
+mod lean_json;
 #[cfg(kani)]
 mod proofs;
+#[cfg(test)]
+mod proptest_config;
 
 pub use codec::{Newline, ReceiveNewline, SessionEncoding, TransmitNewline};
 pub use config::{

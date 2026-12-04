@@ -1,0 +1,53 @@
+schema = 1
+
+[serial]
+baud_rate = 115200          # 1..=4000000
+data_bits = "eight"         # five, six, seven, eight
+parity = "none"             # none, odd, even
+stop_bits = "one"           # one, two
+flow = "none"               # none, xonxoff, rtscts
+dtr = "off"                 # on, off: DTR level after opening
+rts = "off"                 # on, off: RTS level after opening (ignored with rtscts)
+read_timeout_ms = 20        # 1..=100
+reconnect = true            # reopen the port after the link is lost
+reconnect_interval_ms = 1000  # 100..=60000
+release_settle_ms = 2000    # 0..=60000: closed time after a release
+
+[newline]
+receive = "auto"            # cr, crlf, lf, auto (see Newlines)
+transmit = "cr"             # cr, crlf, lf
+
+[encoding]
+session = "shift_jis"       # shift_jis, utf-8
+
+[terminal]
+columns = 80                # 1..=500
+rows = 24                   # 1..=500
+scrollback = 10000          # 0..=100000
+local_echo = false
+palette = "dark"            # a theme name, see Themes
+ambiguous_width = "auto"    # 1, 2, auto (see Platform notes)
+title = "rs-term {port}"    # {port} {baud} {frame} {encoding} {state} {device_title}; empty: leave the title
+bell = true                 # pass the device's bell on
+mouse_reporting = true      # tell the device about mouse events
+device_clipboard = false    # let the device set the clipboard (OSC 52)
+backspace = "bs"            # bs (0x08), del (0x7F)
+
+[log]
+directory = ""              # empty: platform default (see Logs)
+name_template = "{port}_{date}_{time}.log"
+rotate_bytes = 10485760     # 64 KiB..=1 GiB
+rotate_keep = 5             # 1..=20
+text_encoding = "utf-8"     # utf-8 only
+timestamp = false           # time at the start of every logged line
+append = false              # add to an existing log file
+
+[send]
+char_delay_ms = 0           # 0..=10000: pause after every character
+line_delay_ms = 0           # 0..=60000: pause after every line
+
+[control]
+name = ""                   # empty: no control endpoint
+
+[transfer]
+directory = ""              # empty: the current directory

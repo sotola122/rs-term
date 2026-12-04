@@ -5,6 +5,8 @@ mod cli;
 mod control;
 mod copy;
 mod keys;
+#[cfg(test)]
+mod proptest_config;
 mod redraw;
 mod signal;
 mod status;

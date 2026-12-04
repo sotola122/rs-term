@@ -131,6 +131,11 @@ impl Sender {
                 return;
             }
             self.ack_open = false;
+            // Whatever is still waiting in `out` is a retransmission of the
+            // block this ACK answers (the port had no room to take it). Sent
+            // later, the receiver's ACK of that copy would pass the gate
+            // for the next block.
+            self.out.clear();
         }
         match (byte, self.state) {
             (CRC_REQUEST, State::Start) => {
@@ -270,8 +275,10 @@ impl Sender {
                 self.fail("Timed out waiting for the receiver", true)
             }
             // The files are across; a receiver that skips the closing
-            // header does not make the batch fail.
-            State::NextHeader => self.finish(),
+            // header does not make the batch fail. Files still queued were
+            // never asked for.
+            State::NextHeader if self.queue.is_empty() => self.finish(),
+            State::NextHeader => self.fail("Timed out waiting for the receiver", true),
             State::Header | State::Data | State::Eot | State::End => {
                 self.resend(now, "The receiver stopped answering");
             }

@@ -128,13 +128,13 @@ impl Screen {
             return;
         };
         state.matches = self.find_matches(&mut state.regex);
-        state.current = state.current.and_then(|index| {
-            state
-                .matches
-                .len()
-                .checked_sub(1)
-                .map(|last| index.min(last))
-        });
+        let last = state.matches.len().checked_sub(1);
+        // With no current match to keep (the search found nothing before),
+        // the newest new match becomes current, as `search_start` does.
+        state.current = match state.current {
+            Some(index) => last.map(|last| index.min(last)),
+            None => last,
+        };
         state.found_at = self.content_gen;
         self.search = Some(state);
     }

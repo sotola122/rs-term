@@ -3,18 +3,18 @@
 
 use std::time::Duration;
 
-pub(super) const SOH: u8 = 0x01;
+pub(crate) const SOH: u8 = 0x01;
 pub(super) const STX: u8 = 0x02;
 pub(super) const EOT: u8 = 0x04;
 pub(super) const BS: u8 = 0x08;
 pub(super) const ACK: u8 = 0x06;
 pub(super) const NAK: u8 = 0x15;
 pub(super) const CAN: u8 = 0x18;
-pub(super) const SUB: u8 = 0x1A;
+pub(crate) const SUB: u8 = 0x1A;
 /// What a receiver sends to ask for CRC blocks.
 pub(super) const CRC_REQUEST: u8 = b'C';
 
-pub(super) const SHORT_BLOCK: usize = 128;
+pub(crate) const SHORT_BLOCK: usize = 128;
 pub(super) const LONG_BLOCK: usize = 1024;
 
 /// Wait for a block, an answer or the next byte of a block.
@@ -44,7 +44,7 @@ pub(super) enum Flavor {
 }
 
 /// CRC-16/XMODEM (polynomial 0x1021, start 0).
-pub(super) fn crc16(data: &[u8]) -> u16 {
+pub(crate) fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0u16;
     for &byte in data {
         crc ^= u16::from(byte) << 8;
@@ -59,12 +59,12 @@ pub(super) fn crc16(data: &[u8]) -> u16 {
     crc
 }
 
-pub(super) fn checksum(data: &[u8]) -> u8 {
+pub(crate) fn checksum(data: &[u8]) -> u8 {
     data.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte))
 }
 
 /// One block on the wire. `data` is 128 or 1024 bytes.
-pub(super) fn encode(number: u8, data: &[u8], crc: bool) -> Vec<u8> {
+pub(crate) fn encode(number: u8, data: &[u8], crc: bool) -> Vec<u8> {
     let mut block = Vec::with_capacity(data.len() + 5);
     block.push(if data.len() > SHORT_BLOCK { STX } else { SOH });
     block.push(number);
@@ -103,13 +103,13 @@ impl CanCounter {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Block {
-    pub(super) number: u8,
-    pub(super) data: Vec<u8>,
+pub(crate) struct Block {
+    pub(crate) number: u8,
+    pub(crate) data: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Parsed {
+pub(crate) enum Parsed {
     /// The block is not complete yet.
     More,
     /// A whole block arrived and does not check out.
@@ -117,9 +117,20 @@ pub(super) enum Parsed {
     Good(Block),
 }
 
+/// Bytes in the block that starts with `first` (SOH or STX), check bytes
+/// included.
+pub(super) fn block_len(first: u8, crc: bool) -> usize {
+    let size = if first == SOH {
+        SHORT_BLOCK
+    } else {
+        LONG_BLOCK
+    };
+    3 + size + if crc { 2 } else { 1 }
+}
+
 /// Reads the block that `bytes` holds from its first byte (SOH or STX). The
 /// caller feeds byte by byte, so a complete block is all of `bytes`.
-pub(super) fn parse(bytes: &[u8], crc: bool) -> Parsed {
+pub(crate) fn parse(bytes: &[u8], crc: bool) -> Parsed {
     let size = match bytes.first() {
         Some(&SOH) => SHORT_BLOCK,
         Some(&STX) => LONG_BLOCK,

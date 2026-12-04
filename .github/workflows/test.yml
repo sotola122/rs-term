@@ -7,32 +7,123 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the superseded run of that pull request.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    name: windows-latest (required)
-    runs-on: windows-latest
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-latest (required)
+            os: windows-latest
+          - name: ubuntu-latest
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+        with:
+          tools: nextest
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: test
-        run: cargo test --locked --workspace
+      # The ci profile (.config/nextest.toml) kills a hung test after 2 minutes
+      # and writes target/nextest/ci/junit.xml.
+      - name: nextest
+        run: cargo nextest run --locked --workspace --profile ci
+      # nextest does not run doc tests.
+      - name: doc tests
+        run: cargo test --doc --locked --workspace
+      - name: docs
+        if: ${{ runner.os == 'Linux' }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --locked
+      - name: Write the test summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.os }}
+        run: |
+          junit=target/nextest/ci/junit.xml
+          {
+            echo "### Tests (${RUNNER_LABEL})"
+            if [ -f "$junit" ]; then
+              head=$(grep -m1 -o '<testsuites [^>]*>' "$junit")
+              attr() { sed -n "s/.* $1=\"\\([^\"]*\\)\".*/\\1/p" <<<"$head"; }
+              echo
+              echo "| tests | skipped | failures | errors | seconds |"
+              echo "| ---: | ---: | ---: | ---: | ---: |"
+              echo "| $(attr tests) | $(attr skipped) | $(attr failures) | $(attr errors) | $(attr time) |"
+            else
+              echo
+              echo "No JUnit report was written (the run stopped before the tests)."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Upload the JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
 
-  linux:
-    name: ubuntu-latest
+  coverage:
+    name: coverage (ubuntu-latest)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - name: fmt
-        run: cargo fmt --all -- --check
-      - name: clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: test
-        run: cargo test --locked --workspace
+        with:
+          tools: nextest,cargo-llvm-cov
+      - name: Add llvm-tools
+        run: rustup component add llvm-tools-preview
+      - name: Measure coverage
+        run: cargo llvm-cov nextest --workspace --locked --profile ci --lcov --output-path lcov.info
+      - name: Write the coverage summary
+        run: |
+          set -o pipefail
+          cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          lines=$(awk '$1 == "TOTAL" { print $10 }' coverage-summary.txt)
+          {
+            echo "### Coverage"
+            echo
+            echo "Line coverage: **${lines}** (floor: $(cat .config/coverage-floor)%, from \`.config/coverage-floor\`)"
+            echo
+            echo '```'
+            cat coverage-summary.txt
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Enforce the line coverage floor
+        run: cargo llvm-cov report --fail-under-lines "$(cat .config/coverage-floor)" >/dev/null
+      - name: Upload lcov
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: lcov
+          path: lcov.info
+          if-no-files-found: warn
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          tools: cargo-deny
+      # Advisories, bans, licenses and sources; the policy is deny.toml.
+      - name: cargo deny
+        run: cargo deny --locked check

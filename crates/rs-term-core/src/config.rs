@@ -664,6 +664,9 @@ pub fn parse_transmit_newline(text: &str) -> Option<TransmitNewline> {
 }
 
 #[cfg(test)]
+mod proptests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

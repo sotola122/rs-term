@@ -553,7 +553,39 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-The `test` workflow runs these three commands on `windows-latest` and `ubuntu-latest` for every push and pull request. The `build` workflow builds release binaries for both targets and the unsigned MSI on every push, and checks the signing script with a throwaway certificate.
+The `test` workflow runs fmt, clippy, the tests (`cargo nextest` with the `ci` profile, plus doc tests) and `cargo doc` on `windows-latest` and `ubuntu-latest` for every push and pull request. It also measures line coverage against the floor in `.config/coverage-floor` and runs `cargo deny` (advisories, bans, licenses, sources; policy in `deny.toml`). A test that hangs is killed after 2 minutes. The `build` workflow builds release binaries for both targets and the unsigned MSI on every push, and checks the signing script with a throwaway certificate. The `release` workflow gates on the same tests, attests build provenance for the binaries and the MSI, and publishes `SHA256SUMS` with the draft release.
+
+Optional local tools (`cargo install --locked cargo-nextest cargo-llvm-cov cargo-deny`; coverage also needs `rustup component add llvm-tools-preview`):
+
+```sh
+cargo nextest run --locked --workspace --profile ci   # same runner and hang timeout as CI
+cargo test --doc --locked --workspace                 # doc tests (nextest skips them)
+cargo llvm-cov nextest --workspace --locked           # line coverage; CI fails below .config/coverage-floor
+cargo deny --locked check                             # advisories, bans, licenses, sources
+```
+
+The `kani` workflow model-checks the harnesses in `crates/rs-term-core/src/proofs.rs` (CRCs, XMODEM blocks, ZMODEM escaping, key encoding, viewport rows, newline conversion, macro arithmetic, paced send steps) with [Kani](https://model-checking.github.io/kani/) on every pull request, every push to `main` and on demand. Locally, install it with `cargo install --locked kani-verifier && cargo kani setup`, then run `cargo kani -p rs-term-core` (a single harness: `--harness <name>`).
+
+The `fuzz` workflow runs the [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) targets in `fuzz/` (screen and escape sequences, the ZMODEM decoder, the ZMODEM / XMODEM / YMODEM receivers, macros, `settings.toml`, the Shift_JIS decoder, key encoding) for a minute each on pull requests that touch the core, and ten minutes each every week. Locally, install nightly and `cargo install --locked cargo-fuzz`, then run `cd fuzz && cargo +nightly fuzz run vt_screen -- -max_total_time=60` (`cargo +nightly fuzz list` lists the targets). Inputs that once crashed a target stay in `fuzz/regressions/<target>/` and are replayed by the workflow.
+
+On Linux, `crates/rs-term/tests/e2e_pty.rs` runs the built binary in a pseudo-terminal, renders its screen with `vt100`, and plays the serial device on a second pty (start-up, unplug and replug, release and reopen, the control endpoint, saving settings, an XMODEM-1K send, quit and SIGTERM). It is part of `cargo test`; run only these tests with `cargo test --locked -p rs-term --test e2e_pty`.
+
+### Formal verification
+
+`formal/` is a [Lean 4](https://lean-lang.org/) project (toolchain pinned in `formal/lean-toolchain`) with models of three parts of the core and proofs about them:
+
+- `Formal/Zdle.lean`: ZMODEM ZDLE escaping (`transfer/zmodem/frame.rs`). Decoding what the encoder sent gives the input back for every input and option set (ESCCTL, the byte sent before), and the encoder escapes exactly the bytes a line could mangle (ZDLE, DLE, XON, XOFF and their high-bit forms, CR after `@`, control characters under ESCCTL): on the wire each of them is a ZDLE followed by its escape code.
+- `Formal/StopAndWait.lean`: the XMODEM sender and receiver (`transfer/sender.rs`, `transfer/receiver.rs`) over a line that loses or repeats messages but keeps their order, with timers firing at any time. With one ACK per block that went out, and untaken retransmissions dropped by that ACK, the receiver only ever holds blocks 0 … k-1 of the file in order, and all of it once it reports success. Explicit runs show that the original rule (any ACK advances) and the ACK gate without the drop both let a transfer end "successfully" with a truncated file.
+- `Formal/Link.lean`: the session link and reconnect state machine (`session.rs`, `session/link.rs`). After a user disconnect nothing opens the port until a user connect; with auto-reconnect off a lost port stays `Lost` until a user command; a released port reopens only when its settle time is over or on a user connect.
+
+`formal/Formal/Axioms.lean` fails the build if any declaration needs more than Lean's core axioms (no `sorry`, no added axioms, no native evaluation). `lake exe vectors` writes what the models compute to `formal/vectors/*.json` (ZDLE escaping of every byte and of sample runs under every option set, the decoder's table, scripted XMODEM sender and receiver runs, the link transition for every state and event); the committed files are read by the Rust tests `lean_vectors` in `rs-term-core`, which must match them exactly. The `lean` workflow builds and re-checks the proofs (`leanprover/lean-action` with `leanchecker`), regenerates the vectors and fails if they differ from the committed ones, and runs the Rust tests; it runs on pull requests that touch `formal/` or the modelled files and on pushes to `main`. Locally, with [elan](https://github.com/leanprover/elan) installed:
+
+```sh
+cd formal
+lake build         # proofs and the axiom check
+lake exe vectors   # rewrite formal/vectors/*.json; commit them with the change
+cd .. && cargo test --locked -p rs-term-core --lib lean_vectors
+```
 
 Workspace layout:
 

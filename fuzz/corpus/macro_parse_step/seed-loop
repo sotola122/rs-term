@@ -1,0 +1,7 @@
+n = 0
+:top
+n = n + 1
+if n < 5 goto top
+dispstr 'n=' n
+send #65 n
+end

@@ -5,6 +5,8 @@
 
 mod parse;
 #[cfg(test)]
+mod proptests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -76,7 +78,7 @@ enum Expr {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Arith {
+pub(crate) enum Arith {
     Add,
     Sub,
     Mul,
@@ -328,22 +330,14 @@ impl MacroEngine {
     }
 
     fn eval(&self, expr: &Expr) -> Result<i64, String> {
-        let overflow = || "the number is too large".to_string();
         match expr {
             Expr::Lit(value) => Ok(*value),
             Expr::Var(name) => self.var(name),
-            Expr::Neg(inner) => self.eval(inner)?.checked_neg().ok_or_else(overflow),
-            Expr::Bin(left, op, right) => {
-                let (a, b) = (self.eval(left)?, self.eval(right)?);
-                match op {
-                    Arith::Add => a.checked_add(b),
-                    Arith::Sub => a.checked_sub(b),
-                    Arith::Mul => a.checked_mul(b),
-                    Arith::Div if b == 0 => return Err("division by zero".into()),
-                    Arith::Div => a.checked_div(b),
-                }
-                .ok_or_else(overflow)
-            }
+            Expr::Neg(inner) => self
+                .eval(inner)?
+                .checked_neg()
+                .ok_or_else(|| OVERFLOW.to_string()),
+            Expr::Bin(left, op, right) => arith(*op, self.eval(left)?, self.eval(right)?),
         }
     }
 
@@ -419,6 +413,21 @@ impl MacroEngine {
         }
         Ok(())
     }
+}
+
+const OVERFLOW: &str = "the number is too large";
+
+/// `a op b` in 64 bits: an error for an overflow or a division by zero,
+/// never a panic.
+pub(crate) fn arith(op: Arith, a: i64, b: i64) -> Result<i64, String> {
+    match op {
+        Arith::Add => a.checked_add(b),
+        Arith::Sub => a.checked_sub(b),
+        Arith::Mul => a.checked_mul(b),
+        Arith::Div if b == 0 => return Err("division by zero".into()),
+        Arith::Div => a.checked_div(b),
+    }
+    .ok_or_else(|| OVERFLOW.to_string())
 }
 
 fn flush_text(text: &mut String, actions: &mut Vec<MacroAction>) {

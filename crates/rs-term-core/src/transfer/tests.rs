@@ -771,6 +771,182 @@ fn a_late_duplicate_ack_does_not_skip_a_block() {
 }
 
 #[test]
+fn a_retransmission_the_port_never_took_is_dropped_when_its_block_is_acknowledged() {
+    let dir = TempDir::new();
+    let data = pattern(300);
+    let src = dir.file("src.bin", &data);
+    let dst = dir.path("dst.bin");
+    let t0 = Instant::now();
+    let mut sender = start(Protocol::Xmodem, send_job(&[&src]), t0).unwrap();
+    let mut receiver = start(Protocol::Xmodem, recv_job(&dst), t0).unwrap();
+    receiver.take_output();
+    sender.feed(&[CRC_REQUEST], t0);
+    let first = sender.take_output();
+    receiver.feed(&first, t0);
+    let ack = receiver.take_output();
+    assert_eq!(ack, [ACK]);
+    // No answer in time, so the block is queued again; the port is full and
+    // the copy stays in the sender's output. Then the ACK of the first
+    // block arrives.
+    let later = t0 + Duration::from_secs(10);
+    sender.poll(later);
+    sender.feed(&ack, later);
+    let out = sender.take_output();
+    assert_eq!(
+        out.len(),
+        133,
+        "block 2 only, not a copy of block 1 before it"
+    );
+    assert_eq!(out[1], 2);
+    // Block 2 is lost; the receiver has seen nothing but block 1, and
+    // nothing is left in the sender that its answer could be taken for an
+    // ACK of block 2.
+    let answer = receiver.take_output();
+    assert!(answer.is_empty());
+    sender.feed(&answer, later);
+    assert!(
+        sender.take_output().is_empty(),
+        "block 3 went out unacknowledged"
+    );
+    assert_eq!(sender.poll(later), TransferStatus::Running);
+    // The repeat of block 2 after the next timeout carries on normally.
+    let mut link = Pair::new(sender, receiver, later + Duration::from_secs(10));
+    let (sent, received) = link.drive(pass);
+    assert!(matches!(sent, TransferStatus::Done(_)), "{sent:?}");
+    assert!(matches!(received, TransferStatus::Done(_)), "{received:?}");
+    assert_eq!(fs::read(&dst).unwrap(), data);
+}
+
+#[test]
+fn a_block_that_lost_its_first_byte_is_dropped_not_read_for_eot() {
+    let dir = TempDir::new();
+    let dst = dir.path("dst.bin");
+    let t0 = Instant::now();
+    let mut receiver = start(Protocol::Xmodem, recv_job(&dst), t0).unwrap();
+    receiver.take_output();
+    let good = vec![b'g'; SHORT_BLOCK];
+    let eots = vec![EOT; SHORT_BLOCK];
+    for number in 1..=2 {
+        receiver.feed(&encode(number, &good, true), t0);
+    }
+    assert_eq!(receiver.take_output(), [ACK, ACK]);
+    // Block 3 without its SOH: its data is not a frame, however many EOT it
+    // holds.
+    let block = encode(3, &eots, true);
+    receiver.feed(&block[1..], t0);
+    assert_eq!(receiver.poll(t0), TransferStatus::Running);
+    assert!(
+        receiver.take_output().is_empty(),
+        "nothing is answered while the line is busy"
+    );
+    let quiet = t0 + Duration::from_secs(1);
+    assert_eq!(receiver.poll(quiet), TransferStatus::Running);
+    assert_eq!(receiver.take_output(), [NAK]);
+    receiver.feed(&block, quiet);
+    assert_eq!(receiver.take_output(), [ACK]);
+}
+
+#[test]
+fn a_stray_eot_is_not_confirmed_by_the_data_that_follows() {
+    let dir = TempDir::new();
+    let dst = dir.path("dst.bin");
+    let t0 = Instant::now();
+    let mut receiver = start(Protocol::Xmodem, recv_job(&dst), t0).unwrap();
+    receiver.take_output();
+    for number in 1..=3 {
+        receiver.feed(&encode(number, &[b'a'; SHORT_BLOCK], true), t0);
+    }
+    receiver.take_output();
+    // Block 4 lost its SOH: its number is taken for an EOT and answered
+    // with NAK, but the 0x04 bytes in the data are no frame start.
+    let block = encode(4, &[EOT; SHORT_BLOCK], true);
+    receiver.feed(&block[1..], t0);
+    assert_eq!(receiver.take_output(), [NAK]);
+    assert_eq!(receiver.poll(t0), TransferStatus::Running);
+    let quiet = t0 + Duration::from_secs(1);
+    receiver.poll(quiet);
+    assert_eq!(receiver.take_output(), [NAK]);
+    // The EOT after that is a first one again.
+    receiver.feed(&[EOT], quiet);
+    assert_eq!(receiver.take_output(), [NAK]);
+    assert_eq!(receiver.poll(quiet), TransferStatus::Running);
+}
+
+#[test]
+fn a_crc_block_is_read_as_one_after_the_receiver_asked_for_the_checksum() {
+    let dir = TempDir::new();
+    let dst = dir.path("dst.bin");
+    let t0 = Instant::now();
+    let mut receiver = start(Protocol::Xmodem, recv_job(&dst), t0).unwrap();
+    let mut asked = receiver.take_output();
+    for second in [3, 6, 9] {
+        receiver.poll(t0 + Duration::from_secs(second));
+        asked.extend(receiver.take_output());
+    }
+    assert_eq!(asked, [CRC_REQUEST, CRC_REQUEST, CRC_REQUEST, NAK]);
+    // The sender locked CRC on the first `C`; its first block was lost and
+    // comes again after the NAK. A CRC of 0x04 0x04 must not look like EOTs.
+    let late = t0 + Duration::from_secs(9);
+    let data = (0..SHORT_BLOCK).map(|i| i as u8).collect::<Vec<_>>();
+    let mut block = encode(1, &data, true);
+    let end = block.len();
+    block[end - 2..].copy_from_slice(&[EOT, EOT]);
+    receiver.feed(&block, late);
+    assert!(receiver.take_output().is_empty(), "a bad CRC is not an ACK");
+    let quiet = late + Duration::from_secs(1);
+    receiver.poll(quiet);
+    assert_eq!(receiver.take_output(), [NAK]);
+    receiver.feed(&encode(1, &data, true), quiet);
+    assert_eq!(receiver.take_output(), [ACK]);
+    receiver.feed(&[EOT], quiet);
+    receiver.feed(&[EOT], quiet);
+    assert!(matches!(receiver.poll(quiet), TransferStatus::Done(_)));
+    assert_eq!(fs::read(&dst).unwrap(), data);
+}
+
+#[test]
+fn a_ymodem_receiver_keeps_asking_for_the_next_header_until_the_closing_one() {
+    let dir = TempDir::new();
+    let out = dir.subdir("in");
+    let t0 = Instant::now();
+    let mut receiver = start(Protocol::Ymodem, recv_job(&out), t0).unwrap();
+    receiver.take_output();
+    receiver.feed(&encode(0, &ymodem::header("a.bin", 4, 0), true), t0);
+    receiver.feed(&encode(1, &[7; SHORT_BLOCK], true), t0);
+    receiver.feed(&[EOT, EOT], t0);
+    assert_eq!(
+        receiver.take_output(),
+        [ACK, CRC_REQUEST, ACK, NAK, ACK, CRC_REQUEST]
+    );
+    // No header for 55 seconds: still waiting, and asking.
+    for second in 1..55 {
+        let now = t0 + Duration::from_secs(second);
+        assert_eq!(receiver.poll(now), TransferStatus::Running, "{second} s");
+    }
+    let asked = receiver.take_output();
+    assert!(
+        asked.len() >= 10 && asked.iter().all(|&b| b == CRC_REQUEST),
+        "{asked:?}"
+    );
+    let late = t0 + Duration::from_secs(55);
+    receiver.feed(&encode(0, &[0; SHORT_BLOCK], true), late);
+    assert!(done(&receiver.poll(late)).contains("a.bin"));
+    assert_eq!(fs::read(out.join("a.bin")).unwrap(), [7; 4]);
+
+    // A sender that never comes back after the first file ends the batch
+    // as failed, the finished file stays.
+    let other = dir.subdir("again");
+    let mut receiver = start(Protocol::Ymodem, recv_job(&other), t0).unwrap();
+    receiver.take_output();
+    receiver.feed(&encode(0, &ymodem::header("b.bin", 4, 0), true), t0);
+    receiver.feed(&encode(1, &[9; SHORT_BLOCK], true), t0);
+    receiver.feed(&[EOT, EOT], t0);
+    let end = receiver.poll(t0 + Duration::from_secs(60));
+    assert_eq!(failed(&end), "Timed out waiting for the sender");
+    assert_eq!(fs::read(other.join("b.bin")).unwrap(), [9; 4]);
+}
+
+#[test]
 fn bytes_after_the_final_frame_are_left_to_the_terminal() {
     let dir = TempDir::new();
     let now = Instant::now();

@@ -25,7 +25,7 @@ const SEND_WAIT: Duration = Duration::from_micros(200);
 /// write returns only when the driver has taken every byte it was given: a
 /// large one would hold this thread (no reads, no commands, no cancel) for as
 /// long as the line needs to drain, and forever behind XOFF or a low CTS.
-pub(super) const WRITE_CHUNK: usize = 512;
+pub(crate) const WRITE_CHUNK: usize = 512;
 /// How long one pump keeps writing chunks before it goes back to reading.
 const PUMP_BUDGET: Duration = Duration::from_millis(10);
 /// Commands the session may hold back while the command channel is full.
@@ -275,7 +275,7 @@ struct Paced {
 /// Bytes of the next paced step in `rest`: one byte with a character delay,
 /// a line with only a line delay, a chunk without delays. Only the next
 /// chunk is searched for the end of line, never the whole buffer.
-pub(super) fn paced_step_len(
+pub(crate) fn paced_step_len(
     rest: &[u8],
     char_delay: Duration,
     line_delay: Duration,

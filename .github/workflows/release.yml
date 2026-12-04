@@ -19,20 +19,32 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
+        with:
+          tools: nextest
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: test
-        run: cargo test --locked --workspace
+      # The ci profile (.config/nextest.toml) kills a hung test after 2 minutes.
+      - name: nextest
+        run: cargo nextest run --locked --workspace --profile ci
+      # nextest does not run doc tests.
+      - name: doc tests
+        run: cargo test --doc --locked --workspace
 
   windows:
     name: x86_64-pc-windows-msvc
     needs: [test]
     runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Require the code-signing secrets
         shell: pwsh
@@ -81,6 +93,13 @@ jobs:
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: .github/scripts/sign.ps1 -Files dist/rs-term-x86_64-pc-windows-msvc.msi
+      # Attest the signed files exactly as they are uploaded.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/rs-term.exe
+            dist/rs-term-x86_64-pc-windows-msvc.msi
       - uses: actions/upload-artifact@v7
         with:
           name: rs-term-x86_64-pc-windows-msvc
@@ -91,6 +110,11 @@ jobs:
     name: x86_64-unknown-linux-gnu
     needs: [test]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -99,6 +123,10 @@ jobs:
       - uses: ./.github/actions/package-release
         with:
           target: x86_64-unknown-linux-gnu
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/rs-term
       - uses: actions/upload-artifact@v7
         with:
           name: rs-term-x86_64-unknown-linux-gnu
@@ -109,6 +137,7 @@ jobs:
     name: draft GitHub release
     needs: [windows, linux]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -145,6 +174,12 @@ jobs:
           cp "$msi" "assets/rs-term-${TAG}-x86_64-pc-windows-msvc.msi"
           cp "$cert" assets/rs-term-codesign.cer
           cp "$certinfo" assets/rs-term-codesign.cer.txt
+          # SHA256SUMS covers every other release asset.
+          (
+            cd assets
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' | sort -z | xargs -0 sha256sum > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" assets/* --clobber
           else
