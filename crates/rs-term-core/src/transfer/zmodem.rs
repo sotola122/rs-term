@@ -14,7 +14,11 @@ use std::time::{Duration, Instant};
 
 use super::Transfer;
 
-mod frame;
+pub(crate) mod frame;
+#[cfg(test)]
+mod lean_vectors;
+#[cfg(test)]
+mod proptests;
 mod recv;
 mod send;
 #[cfg(test)]
@@ -33,6 +37,34 @@ pub(super) fn sender(files: Vec<PathBuf>, now: Instant) -> Result<Box<dyn Transf
 /// Starts receiving into `dir`, which must exist.
 pub(super) fn receiver(dir: PathBuf, now: Instant) -> Result<Box<dyn Transfer>, String> {
     Ok(Box::new(recv::Receiver::new(dir, now)?))
+}
+
+/// The frame decoder driven as the receiver drives it, for the fuzz targets.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_decode<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Vec<String> {
+    let mut decoder = frame::Decoder::new();
+    let mut events = Vec::new();
+    let mut all = Vec::new();
+    for chunk in chunks {
+        let mut rest = chunk;
+        let mut stalled = 0;
+        while !rest.is_empty() {
+            let used = decoder.push(rest, &mut events);
+            assert!(
+                used <= rest.len(),
+                "decoder used more bytes than it was given"
+            );
+            assert!(
+                used > 0 || !events.is_empty(),
+                "decoder neither used a byte nor produced an event"
+            );
+            stalled = if used == 0 { stalled + 1 } else { 0 };
+            assert!(stalled < 8, "decoder produced events without using bytes");
+            rest = &rest[used..];
+            all.extend(events.drain(..).map(|event| format!("{event:?}")));
+        }
+    }
+    all
 }
 
 /// Eight CAN to stop the peer's parser, eight BS to wipe them from its screen.

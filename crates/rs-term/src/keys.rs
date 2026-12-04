@@ -345,6 +345,9 @@ pub fn is_prefix(key: &KeyEvent, prefix: Prefix) -> bool {
 }
 
 #[cfg(test)]
+mod proptests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rs_term_core::encode_key;

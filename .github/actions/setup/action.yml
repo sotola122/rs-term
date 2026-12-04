@@ -1,9 +1,13 @@
 name: Setup
-description: Install the Linux libraries, the repo Rust toolchain, and rust-cache.
+description: Install the Linux libraries, the repo Rust toolchain, optional cargo tools, and rust-cache.
 
 inputs:
   targets:
     description: Extra rustup targets, space-separated
+    required: false
+    default: ""
+  tools:
+    description: Cargo tools to install as prebuilt binaries (taiki-e/install-action syntax, comma-separated, for example nextest,cargo-deny)
     required: false
     default: ""
 
@@ -36,5 +40,11 @@ runs:
       env:
         TARGETS: ${{ inputs.targets }}
       run: rustup target add $TARGETS
+
+    - name: Install cargo tools
+      if: ${{ inputs.tools != '' }}
+      uses: taiki-e/install-action@v2
+      with:
+        tool: ${{ inputs.tools }}
 
     - uses: Swatinem/rust-cache@v2

@@ -1,0 +1,4 @@
+send 'x' y
+goto nowhere
+z = 1 / 0
+bogus command

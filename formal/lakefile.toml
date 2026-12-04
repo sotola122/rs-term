@@ -1,0 +1,13 @@
+name = "formal"
+version = "0.1.0"
+defaultTargets = ["Formal", "vectors"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "Formal"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a branch cancels the superseded build of that branch.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,6 +21,7 @@ jobs:
   windows:
     name: x86_64-pc-windows-msvc
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -55,6 +61,7 @@ jobs:
   linux:
     name: x86_64-unknown-linux-gnu
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup

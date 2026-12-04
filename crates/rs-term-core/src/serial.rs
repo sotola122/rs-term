@@ -16,7 +16,7 @@ mod inuse;
 mod params;
 #[cfg(test)]
 mod tests;
-mod worker;
+pub(crate) mod worker;
 
 use errors::{map_open_error, map_serial_error, named};
 pub use inuse::{port_in_use_by_other, InUse};

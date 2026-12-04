@@ -9,13 +9,21 @@
 
 ## Required checks
 
-Run all three CI checks (`.github/workflows/test.yml` runs them on `windows-latest` and `ubuntu-latest`):
+Run all the CI checks (`.github/workflows/test.yml` runs them on `windows-latest` and `ubuntu-latest`; `cargo test --locked --workspace` still works locally in place of nextest):
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo nextest run --locked --workspace --profile ci
+cargo test --doc --locked --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked
 ```
+
+CI also runs `cargo llvm-cov nextest --workspace --locked` (line coverage must stay at or above the number in `.config/coverage-floor`; raise it when coverage grows) and `cargo deny --locked check` (policy in `deny.toml`; add a new dependency license there only on purpose). Install the tools with `cargo install --locked cargo-nextest cargo-llvm-cov cargo-deny`.
+
+Kani proof harnesses live in `crates/rs-term-core/src/proofs.rs` (`#[cfg(kani)]`, bounded inputs, each harness under about 2 minutes; keep it that way: avoid `format!`, `assert_eq!` on `Debug` types and vectors of unknown length, which make the solver intractable). `.github/workflows/kani.yml` runs `cargo kani -p rs-term-core`; run it locally when you change a function a harness calls (CRCs, `transfer::block`, ZDLE escaping in `transfer::zmodem::frame`, `encode_key`, `NewlineConverter`, `macros::arith`, `paced_step_len`). The items they call are `pub(crate)` for that reason: keep them so.
+
+Lean 4 models live in `formal/` (`.github/workflows/lean.yml`). When you change ZDLE escaping (`transfer/zmodem/frame.rs`), the XMODEM sender or receiver rules (`transfer/sender.rs`, `transfer/receiver.rs`) or link transitions (`session.rs`, `session/link.rs`), the `lean_vectors` tests fail until the matching model in `formal/Formal/` says the same: update the model and its proofs (`cd formal && lake build`; no `sorry`, `native_decide` or new axioms, `Formal/Axioms.lean` rejects them), run `lake exe vectors`, and commit the changed `formal/vectors/*.json` with the code. A vector that disagrees means the Rust or the model is wrong: find out which before regenerating.
 
 Windows-specific code must also pass clippy for `x86_64-pc-windows-msvc`. From Linux, install the target once (`rustup target add x86_64-pc-windows-msvc`) and run:
 

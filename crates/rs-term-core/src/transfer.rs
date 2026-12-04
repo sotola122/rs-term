@@ -9,14 +9,21 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-mod block;
+pub(crate) mod block;
+#[cfg(test)]
+mod lean_vectors;
+#[cfg(test)]
+mod proptests;
 mod receiver;
 mod sender;
 #[cfg(test)]
 mod tests;
 mod xmodem;
 mod ymodem;
-mod zmodem;
+pub(crate) mod zmodem;
+
+#[cfg(feature = "fuzzing")]
+pub(crate) use zmodem::fuzz_decode as zmodem_fuzz_decode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {

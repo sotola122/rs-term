@@ -251,7 +251,9 @@ pub fn encode_mouse(event: MouseReport, modes: &TermModes) -> Option<Vec<u8>> {
     if modes.mouse != MouseMode::X10 {
         code += 4 * u8::from(event.shift) + 8 * u8::from(event.alt) + 16 * u8::from(event.ctrl);
     }
-    let (column, row) = (event.column + 1, event.row + 1);
+    // Saturate: an SGR position has no limit of its own, and a legacy one
+    // that far out fails `push_position` whatever it saturates to.
+    let (column, row) = (event.column.saturating_add(1), event.row.saturating_add(1));
     if sgr {
         let last = if matches!(event.kind, MouseKind::Release(_)) {
             'm'
@@ -271,7 +273,7 @@ pub fn encode_mouse(event: MouseReport, modes: &TermModes) -> Option<Vec<u8>> {
 /// A 1-based position as a character: one byte up to 223, or UTF-8 up to
 /// 2015 in the UTF-8 encoding.
 fn push_position(bytes: &mut Vec<u8>, position: usize, utf8: bool) -> Option<()> {
-    let value = u32::try_from(position + 32).ok()?;
+    let value = u32::try_from(position.saturating_add(32)).ok()?;
     if utf8 {
         let ch = char::from_u32(value).filter(|_| value <= 0x7FF)?;
         let mut buffer = [0; 4];

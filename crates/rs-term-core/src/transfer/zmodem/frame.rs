@@ -1,7 +1,7 @@
 //! ZMODEM wire format: CRCs, ZDLE escaping, headers and data subpackets.
 
 pub(super) const ZPAD: u8 = b'*';
-pub(super) const ZDLE: u8 = 0x18;
+pub(crate) const ZDLE: u8 = 0x18;
 pub(super) const ZBIN: u8 = b'A';
 pub(super) const ZHEX: u8 = b'B';
 pub(super) const ZBIN32: u8 = b'C';
@@ -98,11 +98,11 @@ static CRC16_TABLE: [u16; 256] = crc16_table();
 static CRC32_TABLE: [u32; 256] = crc32_table();
 
 /// CRC-16/XMODEM (polynomial 0x1021, initial 0).
-pub(super) fn crc16(data: &[u8]) -> u16 {
+pub(crate) fn crc16(data: &[u8]) -> u16 {
     data.iter().fold(0, |crc, &b| crc16_update(crc, b))
 }
 
-fn crc16_update(crc: u16, byte: u8) -> u16 {
+pub(crate) fn crc16_update(crc: u16, byte: u8) -> u16 {
     (crc << 8) ^ CRC16_TABLE[usize::from((crc >> 8) as u8 ^ byte)]
 }
 
@@ -112,7 +112,7 @@ pub(super) fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0, |crc, &b| crc32_update(crc, b))
 }
 
-pub(super) fn crc32_update(crc: u32, byte: u8) -> u32 {
+pub(crate) fn crc32_update(crc: u32, byte: u8) -> u32 {
     (crc >> 8) ^ CRC32_TABLE[usize::from(crc as u8 ^ byte)]
 }
 
@@ -156,7 +156,7 @@ impl Crc {
 
 /// A frame header: type and the four position / flag bytes in wire order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Header {
+pub(crate) struct Header {
     pub kind: u8,
     pub data: [u8; 4],
 }
@@ -209,7 +209,7 @@ impl Header {
 }
 
 /// Builds frames; remembers the last byte sent for the `@` CR rule.
-pub(super) struct Encoder {
+pub(crate) struct Encoder {
     /// Escape every control character (the peer asked for ESCCTL).
     pub escctl: bool,
     last: u8,
@@ -310,7 +310,7 @@ fn hex_value(b: u8) -> Option<u8> {
 
 /// What the decoder found in the byte stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Event {
+pub(crate) enum Event {
     Header(Header),
     /// A header with a bad CRC or malformed digits.
     BadHeader,
@@ -348,7 +348,7 @@ enum State {
     },
 }
 
-enum Unescaped {
+pub(crate) enum Unescaped {
     Skip,
     Byte(u8),
     End(u8),
@@ -357,7 +357,7 @@ enum Unescaped {
 
 /// Incremental parser. After a header that carries data (ZFILE, ZSINIT,
 /// ZDATA, ZCOMMAND) it parses subpackets until one ends the frame.
-pub(super) struct Decoder {
+pub(crate) struct Decoder {
     state: State,
     /// A ZDLE was seen in a decoded state.
     esc: bool,
@@ -423,7 +423,7 @@ impl Decoder {
         self.crc_bytes.clear();
     }
 
-    fn unescape(&mut self, b: u8) -> Unescaped {
+    pub(crate) fn unescape(&mut self, b: u8) -> Unescaped {
         if self.esc {
             self.esc = false;
             return match b {

@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::block::{
-    cancel_sequence, parse, Block, CanCounter, Flavor, Parsed, ACK, BLOCK_TIMEOUT, CAN,
-    CRC_REQUEST, CRC_TRIES, EOT, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_RETRIES, NAK, QUIET, SOH,
-    START_INTERVAL, STX, SUB,
+    block_len, cancel_sequence, parse, Block, CanCounter, Flavor, Parsed, ACK, CAN, CRC_REQUEST,
+    CRC_TRIES, EOT, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_RETRIES, NAK, QUIET, SOH, START_INTERVAL,
+    STX, SUB,
 };
 use super::ymodem;
 use super::{Transfer, TransferProgress, TransferStatus};
@@ -69,6 +69,22 @@ impl Incoming {
     }
 }
 
+/// What the receiver does with bytes that are no frame. Frames are only
+/// looked for at a frame start: after a framing error the rest of the
+/// damaged block (or whatever else follows) is thrown away until the line
+/// has been quiet, for data bytes in it (0x01, 0x02, 0x04, 0x18) must not be
+/// taken for SOH, STX, EOT or CAN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purge {
+    /// Bytes are read as frames.
+    Off,
+    /// Throw bytes away until the line is quiet. The sender may not have
+    /// started (it is noise, not a damaged block), so nothing is sent.
+    Silent,
+    /// The same, then ask for the block again.
+    Nak,
+}
+
 pub(super) struct Receiver {
     flavor: Flavor,
     /// The directory (YMODEM).
@@ -84,8 +100,8 @@ pub(super) struct Receiver {
     /// One EOT was answered with NAK; a second one ends the file.
     eot_seen: bool,
     rx: Vec<u8>,
-    /// Bytes that are no block arrived since the last good one.
-    garbage: bool,
+    /// After a framing error: bytes are dropped until the line is quiet.
+    purge: Purge,
     last_rx: Instant,
     start_tries: u32,
     next_start: Instant,
@@ -141,7 +157,7 @@ impl Receiver {
             expected: 0,
             eot_seen: false,
             rx: Vec::new(),
-            garbage: false,
+            purge: Purge::Off,
             last_rx: now,
             start_tries: 0,
             next_start: now,
@@ -207,11 +223,13 @@ impl Receiver {
         }
         self.out.push(NAK);
         self.deadline = now + IDLE_TIMEOUT;
-        self.garbage = false;
     }
 
     fn on_byte(&mut self, byte: u8, now: Instant) {
         self.last_rx = now;
+        if self.purge != Purge::Off {
+            return;
+        }
         if !self.rx.is_empty() {
             self.rx.push(byte);
             return self.on_partial(now);
@@ -220,26 +238,74 @@ impl Receiver {
             return self.fail("Cancelled by the sender", false);
         }
         match byte {
-            SOH | STX => self.rx.push(byte),
+            SOH | STX => {
+                // A block, not the repeat of an EOT the sender owes us.
+                self.eot_seen = false;
+                self.rx.push(byte);
+            }
             EOT => self.on_eot(now),
             CAN => {}
-            _ => self.garbage = true,
+            _ => self.start_purge(false),
         }
     }
 
+    /// A framing error: throw the line away until it is quiet. The sender is
+    /// asked for the block again then, unless this was noise before it
+    /// started (`heard_block` false): a NAK would pick its checksum mode.
+    fn start_purge(&mut self, heard_block: bool) {
+        self.rx.clear();
+        self.eot_seen = false;
+        self.purge = if heard_block || self.got_first || self.files_done > 0 {
+            Purge::Nak
+        } else {
+            Purge::Silent
+        };
+    }
+
+    /// The receiver asked for the checksum, but a CRC sender may be there:
+    /// it saw an earlier `C` and its first block was lost. Such a block is
+    /// one byte longer than a checksum block.
+    fn mode_unconfirmed(&self) -> bool {
+        !self.crc && !self.got_first
+    }
+
     fn on_partial(&mut self, now: Instant) {
-        match parse(&self.rx, self.crc) {
-            Parsed::More => {}
-            Parsed::Bad => {
-                self.rx.clear();
-                self.nak(now);
+        let mut crc = self.crc;
+        if self.mode_unconfirmed() {
+            // A block that is whole for a checksum may be the start of one
+            // with CRC: it is judged when the next byte arrives or the line
+            // falls quiet (see `settle`).
+            if self.rx.len() <= block_len(self.rx[0], false) {
+                return;
             }
+            crc = true;
+        }
+        match parse(&self.rx, crc) {
+            Parsed::More => {}
+            Parsed::Bad => self.start_purge(true),
             Parsed::Good(block) => {
                 self.rx.clear();
-                self.garbage = false;
+                self.crc = crc;
                 self.on_block(block, now);
             }
         }
+    }
+
+    /// The line fell quiet in the middle of a block before the first one
+    /// was accepted: a whole checksum block is one, anything else was cut.
+    fn settle(&mut self, now: Instant) {
+        if self.mode_unconfirmed() && self.rx.len() == block_len(self.rx[0], false) {
+            match parse(&self.rx, false) {
+                Parsed::Good(block) => {
+                    self.rx.clear();
+                    return self.on_block(block, now);
+                }
+                Parsed::Bad => return self.start_purge(true),
+                Parsed::More => {}
+            }
+        }
+        // A truncated first block: the sender will send it again.
+        self.rx.clear();
     }
 
     fn on_block(&mut self, block: Block, now: Instant) {
@@ -366,37 +432,30 @@ impl Receiver {
         Ok(())
     }
 
-    fn handshake_limit(&self) -> Duration {
-        if self.header_phase && self.files_done > 0 {
-            BLOCK_TIMEOUT
-        } else {
-            HANDSHAKE_TIMEOUT
-        }
-    }
-
     fn on_timer(&mut self, now: Instant) {
         let quiet = now.saturating_duration_since(self.last_rx) >= QUIET;
-        if !self.got_first {
+        if self.purge != Purge::Off {
+            if quiet {
+                let ask = self.purge == Purge::Nak;
+                self.purge = Purge::Off;
+                if ask {
+                    self.nak(now);
+                }
+            }
+        } else if !self.got_first {
             if !self.rx.is_empty() {
-                // A truncated first block: the sender will send it again.
                 if quiet {
-                    self.rx.clear();
+                    self.settle(now);
                 }
-            } else if now >= self.phase_started + self.handshake_limit() {
-                if self.header_phase && self.files_done > 0 {
-                    // The files are in; a sender that skips the closing
-                    // header does not make the batch fail.
-                    self.finish();
-                } else {
-                    self.fail("Timed out waiting for the sender", true);
-                }
+            } else if now >= self.phase_started + HANDSHAKE_TIMEOUT {
+                self.fail("Timed out waiting for the sender", true);
             } else if now >= self.next_start {
                 self.send_start(now);
             }
-        } else if (!self.rx.is_empty() || self.garbage) && quiet {
+        } else if !self.rx.is_empty() && quiet {
             self.rx.clear();
             self.nak(now);
-        } else if self.rx.is_empty() && !self.garbage && now >= self.deadline {
+        } else if self.rx.is_empty() && now >= self.deadline {
             self.nak(now);
         }
     }

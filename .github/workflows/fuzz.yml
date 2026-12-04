@@ -1,0 +1,123 @@
+name: fuzz
+
+# cargo-fuzz targets in fuzz/ (libFuzzer, nightly). A pull request that touches
+# the core or the fuzz crate runs each target for a minute; the weekly run goes
+# ten minutes. A crash fails the job and uploads the input.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each target
+        required: false
+        default: "60"
+  pull_request:
+    paths:
+      - "crates/rs-term-core/**"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - vt_screen
+          - zmodem_decoder
+          - zmodem_receiver
+          - xymodem_receiver
+          - macro_parse_step
+          - settings_load
+          - codec_decode
+          - key_encode
+    env:
+      # Seconds of fuzzing: ten minutes on the schedule, else the dispatch input or one minute.
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || github.event.inputs.seconds || '60' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Linux system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libudev-dev
+
+      # The fuzz crate is outside the workspace and needs nightly (sanitizer flags).
+      # cargo-fuzz comes from the cargo-binstall fallback as a musl build, whose
+      # default --target is x86_64-unknown-linux-musl: the sanitizer cannot link
+      # there and the target is not installed. Every cargo fuzz call below passes
+      # the gnu host triple explicitly.
+      - name: Install nightly
+        run: rustup toolchain install nightly --profile minimal
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      # The corpus grows run over run; the hand-written seeds are in git.
+      - name: Restore the corpus
+        id: corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Build
+        working-directory: fuzz
+        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu ${{ matrix.target }}
+
+      # Inputs that crashed once must stay fixed.
+      - name: Replay regressions
+        working-directory: fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          shopt -s nullglob
+          inputs=(regressions/"$TARGET"/*)
+          if [ ${#inputs[@]} -eq 0 ]; then
+            echo "no regressions for $TARGET"
+          else
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "${inputs[@]}" -- -runs=0 -timeout=10 -rss_limit_mb=2048
+          fi
+
+      - name: Fuzz
+        working-directory: fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" -- \
+            -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048
+
+      - name: Save the corpus
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+      - name: Upload crashes
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

@@ -7,6 +7,8 @@
 
 mod color;
 mod modes;
+#[cfg(test)]
+mod proptests;
 mod reply;
 mod search;
 #[cfg(test)]
@@ -328,6 +330,11 @@ impl Handler for Logged<'_> {
     }
 }
 
+/// The narrowest grid. `alacritty_terminal` hangs resizing a grid that holds
+/// a wide character to one column and panics writing one there, so a pane
+/// narrower than this still gets a grid of this width (the view clips it).
+const MIN_COLUMNS: usize = 2;
+
 pub(crate) struct Screen {
     term: Term<ReplyListener>,
     parser: Processor,
@@ -355,7 +362,7 @@ impl Screen {
         wide: bool,
         palette: TerminalPalette,
     ) -> Self {
-        let columns = columns.max(1);
+        let columns = columns.max(MIN_COLUMNS);
         let rows = rows.max(1);
         let events = Rc::new(RefCell::new(Events::default()));
         let config = Config {
@@ -465,7 +472,7 @@ impl Screen {
     }
 
     pub(crate) fn resize(&mut self, columns: usize, rows: usize) {
-        let columns = columns.max(1);
+        let columns = columns.max(MIN_COLUMNS);
         let rows = rows.max(1);
         if columns == self.columns && rows == self.rows {
             return;

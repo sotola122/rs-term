@@ -44,7 +44,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> Option<SetCursorStyle> {
     draw_with(frame, app, &app.status_view())
 }
 
-/// [`draw`] with the status line the caller already built, so the loop builds
+/// Draws the frame with the status line the caller already built, so the loop builds
 /// it once per frame.
 pub fn draw_with(frame: &mut Frame, app: &App, status: &StatusView) -> Option<SetCursorStyle> {
     let area = frame.area();
@@ -179,9 +179,15 @@ fn render_pane(
                 col += 1;
                 continue;
             }
-            let width = (cell.width as usize).max(1);
+            let mut width = (cell.width as usize).max(1);
             let style = cell_style(cell, snap, row, col, &palette, mode);
-            let text = if cell.text.is_empty() {
+            // A pane narrower than the grid clips a 2-cell cell at its edge:
+            // show a blank there instead of half a character.
+            let clipped = col + width > cols;
+            if clipped {
+                width = 1;
+            }
+            let text = if cell.text.is_empty() || clipped {
                 " "
             } else {
                 cell.text.as_str()
@@ -749,6 +755,23 @@ mod tests {
         assert_eq!(buf[(0, 0)].style().bg, Some(rgb_color(theme.background)));
         assert_eq!(buf[(1, 0)].style().bg, Some(rgb_color(theme.selection)));
         assert_eq!(buf[(1, 0)].symbol(), "b");
+    }
+
+    #[test]
+    fn a_pane_narrower_than_the_grid_clips_a_wide_cell_to_a_blank() {
+        let theme = default_palette();
+        let mut snap = snapshot(ScreenCursor {
+            visible: false,
+            ..cursor(CursorKind::Block)
+        });
+        snap.cells[0] = plain_cell("あ");
+        snap.cells[0].width = 2;
+        snap.cells[1].width = 0;
+        let area = Rect::new(0, 0, 1, 1);
+        let mut buf = Buffer::empty(area);
+        render_pane(&snap, &theme, false, area, &mut buf, &mut None);
+        assert_eq!(buf[(0, 0)].symbol(), " ");
+        assert_eq!(buf[(0, 0)].diff_option, CellDiffOption::default());
     }
 
     #[test]

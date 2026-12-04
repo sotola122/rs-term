@@ -1,0 +1,11 @@
+# cargo-nextest configuration. CI selects the profile with `--profile ci`.
+[profile.ci]
+# A hung test is killed after 4 x 30 s = 2 min instead of hanging the job.
+slow-timeout = { period = "30s", terminate-after = 4 }
+retries = 0
+fail-fast = false
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+# Written to target/nextest/ci/junit.xml.
+path = "junit.xml"

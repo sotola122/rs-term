@@ -13,6 +13,15 @@ mod session;
 mod theme;
 mod transfer;
 
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
+#[cfg(test)]
+mod lean_json;
+#[cfg(kani)]
+mod proofs;
+#[cfg(test)]
+mod proptest_config;
+
 pub use codec::{Newline, ReceiveNewline, SessionEncoding, TransmitNewline};
 pub use config::{
     load_settings_file, load_settings_str, log_dir_from_env, parse_receive_newline,

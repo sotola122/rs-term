@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/rs-term-core", "crates/rs-term"]
+# The fuzz crate needs nightly and its own lockfile; build it with `cargo +nightly fuzz`.
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2021"

@@ -1,8 +1,10 @@
 //! Encoding and newline conversion.
 //!
-//! Shift_JIS is decoded as a whole chunk by `encoding_rs`. C0 bytes are not
-//! peeled off first: a lead byte followed by ESC is the library's malformed
-//! sequence, not a CP932 character.
+//! Both session encodings are decoded as a stream by `encoding_rs`, which
+//! holds back an incomplete sequence at the end of a read and replaces an
+//! invalid one with U+FFFD, so the output does not depend on where reads end.
+//! C0 bytes are not peeled off first: a lead byte followed by ESC is the
+//! library's malformed sequence, not a CP932 character.
 
 use encoding_rs::{Decoder, EncoderResult, SHIFT_JIS, UTF_8};
 
@@ -72,7 +74,7 @@ pub enum TransmitNewline {
 
 pub(crate) struct Codec {
     encoding: SessionEncoding,
-    decoder: Option<Decoder>,
+    decoder: Decoder,
 }
 
 impl Codec {
@@ -84,10 +86,7 @@ impl Codec {
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let Some(decoder) = self.decoder.as_mut() else {
-            return bytes.to_vec();
-        };
-        decode_all(decoder, bytes, false)
+        decode_all(&mut self.decoder, bytes, false)
     }
 
     /// Finish the decoder so a dangling lead byte becomes U+FFFD.
@@ -106,17 +105,15 @@ impl Codec {
     }
 
     fn finish(&mut self) -> Vec<u8> {
-        let Some(decoder) = self.decoder.as_mut() else {
-            return Vec::new();
-        };
-        decode_all(decoder, b"", true)
+        decode_all(&mut self.decoder, b"", true)
     }
 }
 
-fn decoder_for(encoding: SessionEncoding) -> Option<Decoder> {
+fn decoder_for(encoding: SessionEncoding) -> Decoder {
     match encoding {
-        SessionEncoding::Utf8 => None,
-        SessionEncoding::ShiftJis => Some(SHIFT_JIS.new_decoder()),
+        // A leading BOM is the device's U+FEFF, not a marker to drop.
+        SessionEncoding::Utf8 => UTF_8.new_decoder_without_bom_handling(),
+        SessionEncoding::ShiftJis => SHIFT_JIS.new_decoder(),
     }
 }
 
@@ -286,6 +283,9 @@ impl NewlineConverter {
         out
     }
 }
+
+#[cfg(test)]
+mod proptests;
 
 #[cfg(test)]
 mod tests {

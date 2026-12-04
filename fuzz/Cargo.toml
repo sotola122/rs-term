@@ -1,0 +1,73 @@
+[package]
+name = "rs-term-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+rs-term-core = { path = "../crates/rs-term-core", features = ["fuzzing"] }
+tempfile = "3"
+
+[[bin]]
+name = "vt_screen"
+path = "fuzz_targets/vt_screen.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zmodem_decoder"
+path = "fuzz_targets/zmodem_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zmodem_receiver"
+path = "fuzz_targets/zmodem_receiver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xymodem_receiver"
+path = "fuzz_targets/xymodem_receiver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "macro_parse_step"
+path = "fuzz_targets/macro_parse_step.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "settings_load"
+path = "fuzz_targets/settings_load.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_decode"
+path = "fuzz_targets/codec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_encode"
+path = "fuzz_targets/key_encode.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

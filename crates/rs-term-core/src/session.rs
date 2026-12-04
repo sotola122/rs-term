@@ -35,8 +35,12 @@ use crate::serial::PortIo;
 use crate::serial::{self, Command, ModemLines, Readiness, SerialParams, WorkerHandle};
 use crate::theme::{default_palette, TerminalPalette};
 
-mod input;
+pub(crate) mod input;
+#[cfg(test)]
+mod lean_vectors;
 mod link;
+#[cfg(test)]
+mod proptests;
 #[cfg(test)]
 mod tests;
 

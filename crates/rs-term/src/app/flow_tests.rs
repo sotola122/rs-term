@@ -61,16 +61,18 @@ fn a_resize_keeps_the_status_row_below_the_terminal_rows() {
 }
 
 #[test]
-fn a_resize_never_leaves_the_session_without_a_row_or_a_column() {
+fn a_resize_never_leaves_the_session_without_a_row_or_two_columns() {
     let mut app = idle_app();
     app.on_resize(20, 1);
     let snapshot = app.snapshot();
     assert_eq!((snapshot.columns, snapshot.rows), (20, 1));
     assert_eq!(app.size, (20, 1));
 
+    // The grid keeps two columns so a wide character always fits; the view
+    // clips it to the pane.
     app.on_resize(0, 0);
     let snapshot = app.snapshot();
-    assert_eq!((snapshot.columns, snapshot.rows), (1, 1));
+    assert_eq!((snapshot.columns, snapshot.rows), (2, 1));
     assert_eq!(app.size, (1, 1));
 }
 

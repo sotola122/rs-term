@@ -2,3 +2,10 @@
 **/*.rs.bk
 .DS_Store
 docs/
+
+# cargo-fuzz: keep only the hand-written seeds (`seed-*`) of each corpus.
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/corpus/*/*
+!/fuzz/corpus/*/seed-*
