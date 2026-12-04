@@ -18,5 +18,16 @@ toml.workspace = true
 toml_edit = "0.22"
 unicode-width = "0.2"
 
+[features]
+# Exposes internal parsers to the fuzz targets in `fuzz/`. Never enabled by the app.
+fuzzing = []
+
+[dev-dependencies]
+proptest = "1"
+
+[lints.rust]
+# `cfg(kani)` gates the Kani proof harnesses (see `src/proofs.rs`).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
