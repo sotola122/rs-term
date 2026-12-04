@@ -58,8 +58,31 @@ jobs:
           build: true
           test: false
           lint: false
-          # Replays every declaration in the kernel a second time.
-          leanchecker: true
+          # Not lean-action's `leanchecker` input: with Lean v4.36.0 a
+          # leanchecker process that replays two or more modules segfaults
+          # (exit 139, see the next step), and that input checks every
+          # module of `Formal` in one process.
+          leanchecker: false
+      # Replays every declaration in the kernel a second time. One process
+      # per module: leanchecker replays the modules it is given in parallel
+      # tasks and, on v4.36.0, crashes when there is more than one (it
+      # unmaps oleans with `Environment.freeRegions` while another task
+      # may still read them). A module name matches every module below it,
+      # so each name here must have no submodules.
+      - name: Replay the declarations in the kernel
+        working-directory: formal
+        shell: bash
+        run: |
+          set -euo pipefail
+          mods=$(cd .lake/build/lib/lean && find Formal -name '*.olean' | sed -e 's/\.olean$//' -e 's#/#.#g' | sort)
+          if [ -z "$mods" ]; then
+            echo "::error::no Formal modules were built"
+            exit 1
+          fi
+          for m in $mods; do
+            echo "leanchecker $m"
+            lake env leanchecker "$m"
+          done
       - name: Regenerate the vectors
         working-directory: formal
         run: lake exe vectors

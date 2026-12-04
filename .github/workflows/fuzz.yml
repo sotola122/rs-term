@@ -57,6 +57,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libudev-dev
 
       # The fuzz crate is outside the workspace and needs nightly (sanitizer flags).
+      # cargo-fuzz comes from the cargo-binstall fallback as a musl build, whose
+      # default --target is x86_64-unknown-linux-musl: the sanitizer cannot link
+      # there and the target is not installed. Every cargo fuzz call below passes
+      # the gnu host triple explicitly.
       - name: Install nightly
         run: rustup toolchain install nightly --profile minimal
 
@@ -79,7 +83,7 @@ jobs:
 
       - name: Build
         working-directory: fuzz
-        run: cargo +nightly fuzz build ${{ matrix.target }}
+        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu ${{ matrix.target }}
 
       # Inputs that crashed once must stay fixed.
       - name: Replay regressions
@@ -92,7 +96,7 @@ jobs:
           if [ ${#inputs[@]} -eq 0 ]; then
             echo "no regressions for $TARGET"
           else
-            cargo +nightly fuzz run "$TARGET" "${inputs[@]}" -- -runs=0 -timeout=10 -rss_limit_mb=2048
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "${inputs[@]}" -- -runs=0 -timeout=10 -rss_limit_mb=2048
           fi
 
       - name: Fuzz
@@ -100,7 +104,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          cargo +nightly fuzz run "$TARGET" -- \
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" -- \
             -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048
 
       - name: Save the corpus

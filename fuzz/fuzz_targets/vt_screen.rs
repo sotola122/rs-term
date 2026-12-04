@@ -11,6 +11,10 @@
 use libfuzzer_sys::fuzz_target;
 use rs_term_core::{ScreenSnapshot, Session, SessionConfig, SessionEncoding};
 
+/// The narrowest screen the core builds: a wide character needs two cells, so
+/// narrower sizes are raised to this (`MIN_COLUMNS` in `screen.rs`).
+const MIN_COLUMNS: usize = 2;
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -53,7 +57,10 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut config = SessionConfig::default();
     // Terminal-sized, so that runs stay fast: 1 to 120 columns, 1 to 50 rows.
-    let (columns, rows) = (usize::from(columns) % 120 + 1, usize::from(rows) % 50 + 1);
+    let (columns, rows) = (
+        (usize::from(columns) % 120 + 1).max(MIN_COLUMNS),
+        usize::from(rows) % 50 + 1,
+    );
     config.screen.columns = columns;
     config.screen.rows = rows;
     config.screen.scrollback = 200;
@@ -69,7 +76,7 @@ fuzz_target!(|data: &[u8]| {
                 6 => session.apply_rx_remainder(input.data()?),
                 7 => {
                     let (c, r) = (usize::from(input.byte()?), usize::from(input.byte()?));
-                    (columns, rows) = (c % 120 + 1, r % 50 + 1);
+                    (columns, rows) = ((c % 120 + 1).max(MIN_COLUMNS), r % 50 + 1);
                     session.resize(columns, rows);
                 }
                 8 => session.scroll_lines(i32::from(input.short()?)),
