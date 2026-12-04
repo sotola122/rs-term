@@ -19,7 +19,18 @@ A model of one XMODEM file transfer between the sender in
   and the delivered blocks. A block numbered `expected` is stored and ACKed,
   one numbered `expected - 1` is ACKed again without storing, any other
   number cancels (`on_block`); the first EOT is NAKed and the second ends the
-  file (`on_eot`).
+  file (`on_eot`). The code is stricter in three ways the model leaves out,
+  none of which can end a transfer that the model lets finish with the whole
+  file, only delay or cancel it: the block numbered `expected - 1` has other
+  data than the one stored (a repeated stretch of the line that read as a
+  block; the line here repeats whole messages, so a repeat always carries the
+  stored data) cancels; the second EOT ends the file only after the NAK for
+  the first has been taken from the output (`eot_nak_out`: a sender repeats
+  its EOT only after it has that NAK, so an earlier one is data, and a
+  repeated EOT in the same tick of the model's line costs the code one more
+  round trip); and it cancels at the second EOT while a damaged block has not
+  come again (`lost`; the model has no damaged blocks, and `safety` below
+  already shows that a receiver that finishes holds the whole file).
 * Untimed: a timer may fire at any tick (`Sender.timer`, `Receiver.timer`).
   Block contents, CRC / checksum and its fallback, partial blocks, resync,
   CAN counting and the retry limits are left out: a damaged block is a lost

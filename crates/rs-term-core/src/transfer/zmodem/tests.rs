@@ -1109,3 +1109,24 @@ fn the_transfer_keeps_only_the_bytes_up_to_its_end() {
     // Nothing is taken once it is over.
     assert_eq!(sender.feed(b"$ ", t0), 0);
 }
+
+/// A garbled header makes the receiver ZNAK, the sender answers a ZNAK with
+/// its last frame (a ZEOF), and the receiver, which has no file, answers that
+/// with its last frame. That must be the ZRINIT, not the ZNAK again: a ZNAK
+/// is answered by the sender with the same ZEOF, for ever.
+#[test]
+fn a_znak_is_not_what_the_receiver_repeats() {
+    let dest = TempDir::new("dest");
+    let t0 = Instant::now();
+    let mut receiver = Receiver::new(dest.path().to_path_buf(), t0).expect("receiver");
+    receiver.take_output();
+    let mut garbled = hex(Header::pos(ZEOF, 5));
+    garbled[6] ^= 0x01;
+    receiver.feed(&garbled, t0);
+    assert_eq!(headers(&receiver.take_output()), [Header::pos(ZNAK, 0)]);
+    receiver.feed(&bin(Header::pos(ZEOF, 5), true), t0);
+    assert_eq!(
+        headers(&receiver.take_output()),
+        [Header::zrinit(CANFDX | CANOVIO | CANFC32, 0)]
+    );
+}

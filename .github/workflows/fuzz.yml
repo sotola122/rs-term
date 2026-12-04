@@ -2,7 +2,9 @@ name: fuzz
 
 # cargo-fuzz targets in fuzz/ (libFuzzer, nightly). A pull request that touches
 # the core or the fuzz crate runs each target for a minute; the weekly run goes
-# ten minutes. A crash fails the job and uploads the input.
+# ten minutes. A crash fails the job and uploads the input. The proptest-deep
+# job runs the property tests weekly with a new random seed (the tests use a
+# fixed one otherwise, see proptest_config.rs).
 on:
   schedule:
     - cron: "17 3 * * 1"
@@ -121,3 +123,35 @@ jobs:
           name: fuzz-crash-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
+
+  # Random exploration for the property tests, which run with a fixed seed in
+  # every other job. A failure prints the shrunk input (`minimal failing
+  # input`) in the log and the job summary; to repeat it, a bug worth keeping
+  # becomes a plain unit test next to its fix.
+  proptest-deep:
+    name: proptest-deep
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PROPTEST_CASES: "5000"
+      PROPTEST_RNG_SEED: random
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          tools: nextest
+      - name: Property tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo nextest run -p rs-term-core -p rs-term --profile ci -E 'test(proptests)' 2>&1 | tee proptest-deep.log
+      - name: Minimal failing input
+        if: ${{ failure() }}
+        run: |
+          {
+            echo '### Minimal failing input'
+            echo '```'
+            grep -h -A40 -E 'minimal failing input|Test failed|Test aborted' proptest-deep.log | head -200 || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

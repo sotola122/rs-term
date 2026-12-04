@@ -242,6 +242,8 @@ struct Link {
     /// What the receiver took from the wire, and what each side handed back
     /// once it was done (the rest of the line, for the terminal).
     taken: Vec<u8>,
+    /// What the sender wrote, one entry per write, as it left the sender.
+    writes: Vec<Vec<u8>>,
     left_by_receiver: Vec<u8>,
     left_by_sender: Vec<u8>,
     sizes: Vec<usize>,
@@ -314,6 +316,7 @@ impl Link {
             // the 8-bit checksum, a weaker check than this test can excuse.
             to_sender: Lane::new(place(&faults.bytes_to_sender, 8), Vec::new()),
             taken: Vec::new(),
+            writes: Vec::new(),
             left_by_receiver: Vec::new(),
             left_by_sender: Vec::new(),
             sizes,
@@ -325,6 +328,9 @@ impl Link {
         let mut moved = false;
         let out = self.sender.take_output();
         moved |= !out.is_empty();
+        if !out.is_empty() {
+            self.writes.push(out.clone());
+        }
         self.to_receiver.write(&out);
         deliver(
             &mut *self.receiver,
@@ -563,6 +569,16 @@ proptest! {
     /// YMODEM bytes dropped, flipped and repeated, and whole blocks (headers
     /// included) lost, repeated, cut or damaged inside; every protocol takes
     /// dropped, flipped and repeated bytes in the answers.
+    ///
+    /// Not absolute: XMODEM and YMODEM carry a CRC-16 (or an 8-bit checksum
+    /// after the fallback), so a damaged block whose check comes out right
+    /// is taken for good. A repeated or shifted run of bytes does that about
+    /// once in 65536 tries, and a long random search (`PROPTEST_CASES` in
+    /// the tens of thousands) finds one now and then: a wrong file reported
+    /// as done, with the data cut one or two bytes off, is that collision,
+    /// not a receiver bug. Everything a receiver can check beyond the CRC
+    /// (block numbers, repeats with other data, a damaged block that never
+    /// came again, an EOT pair that cannot be an answer) is checked.
     #[test]
     fn a_damaged_transfer_never_reports_a_wrong_file(
         (protocol, contents) in protocol_and_files(),
@@ -586,7 +602,8 @@ proptest! {
     /// start of a block leaves the receiver without the block's header, a
     /// lost first block makes it ask for the checksum while the sender
     /// stays with CRC. The same faults as above, within the first two blocks
-    /// and the first 300 bytes.
+    /// and the first 300 bytes. The CRC-16 / checksum collision limit of the
+    /// property above applies here too.
     #[test]
     fn lost_bytes_never_make_xmodem_report_a_wrong_file(
         protocol in prop::sample::select(vec![Protocol::Xmodem, Protocol::Xmodem1k, Protocol::Ymodem]),
@@ -676,10 +693,19 @@ proptest! {
         let mut receiver = start(protocol, TransferJob::Receive { target: target.clone() }, now)
             .expect("receiver starts");
         receiver.take_output();
-        let mut queue = stream.clone();
-        queue.extend_from_slice(text.as_bytes());
         let (mut taken, mut left, mut at) = (Vec::new(), Vec::new(), 0);
-        deliver(&mut *receiver, &mut queue, now, &sizes, &mut at, &mut taken, &mut left)?;
+        // Write by write, the receiver's answers taken in between: a sender
+        // sends its next frame (the second EOT of XMODEM) only after it has
+        // got them.
+        let last = link.writes.len() - 1;
+        for (index, write) in link.writes.iter().enumerate() {
+            let mut queue = write.clone();
+            if index == last {
+                queue.extend_from_slice(text.as_bytes());
+            }
+            deliver(&mut *receiver, &mut queue, now, &sizes, &mut at, &mut taken, &mut left)?;
+            receiver.take_output();
+        }
         prop_assert!(matches!(receiver.poll(now), TransferStatus::Done(_)), "replay: {:?}", receiver.poll(now));
         prop_assert!(
             left.ends_with(text.as_bytes()),
