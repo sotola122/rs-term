@@ -19,5 +19,5 @@ futures-channel = "=0.3.34"
 ratatui = "=0.30.2"
 serialport = "=4.10.1"
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
