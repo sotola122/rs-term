@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::block::{
     block_len, cancel_sequence, parse, Block, CanCounter, Flavor, Parsed, ACK, CAN, CRC_REQUEST,
-    CRC_TRIES, EOT, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_RETRIES, NAK, QUIET, SOH, START_INTERVAL,
-    STX, SUB,
+    CRC_TRIES, EOT, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_RETRIES, NAK, QUIET, SHORT_BLOCK, SOH,
+    START_INTERVAL, STX, SUB,
 };
 use super::ymodem;
 use super::{Transfer, TransferProgress, TransferStatus};
@@ -85,6 +85,27 @@ enum Purge {
     Nak,
 }
 
+/// The damaged block the receiver is still waiting for. Only a good block of
+/// that number makes up for one whose header was sound (the sender goes on
+/// with the next block only after an ACK, which a repeated block can
+/// forge); when the number is unknown any good block does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    Nothing,
+    Unknown,
+    Block(u8),
+}
+
+impl Lost {
+    /// What is still missing once block `number` has arrived whole.
+    fn after_block(self, number: u8) -> Self {
+        match self {
+            Self::Block(missing) if missing != number => self,
+            _ => Self::Nothing,
+        }
+    }
+}
+
 pub(super) struct Receiver {
     flavor: Flavor,
     /// The directory (YMODEM).
@@ -96,9 +117,19 @@ pub(super) struct Receiver {
     header_phase: bool,
     /// A block of this phase has arrived: the start character is done.
     got_first: bool,
+    /// A block (damaged, or cut short) came on a CRC request before the
+    /// first one was accepted: the sender is one that answers `C`, and a
+    /// checksum-only sender would not have sent it. The fallback to the
+    /// checksum is off, for a CRC block that lost a byte would pass as a
+    /// checksum block now and then (one in 256).
+    crc_sender: bool,
     expected: u8,
     /// One EOT was answered with NAK; a second one ends the file.
     eot_seen: bool,
+    /// The NAK for that EOT has not been taken from `out` yet.
+    eot_nak_out: bool,
+    /// A damaged block was heard and no good block has come since.
+    lost: Lost,
     rx: Vec<u8>,
     /// After a framing error: bytes are dropped until the line is quiet.
     purge: Purge,
@@ -154,8 +185,11 @@ impl Receiver {
             crc: true,
             header_phase: false,
             got_first: false,
+            crc_sender: false,
             expected: 0,
             eot_seen: false,
+            eot_nak_out: false,
+            lost: Lost::Nothing,
             rx: Vec::new(),
             purge: Purge::Off,
             last_rx: now,
@@ -189,7 +223,7 @@ impl Receiver {
     /// `C` asks for CRC. XMODEM falls back to the checksum (NAK) when the
     /// sender does not answer three of them.
     fn send_start(&mut self, now: Instant) {
-        let crc = self.flavor == Flavor::Ymodem || self.start_tries < CRC_TRIES;
+        let crc = self.flavor == Flavor::Ymodem || self.crc_sender || self.start_tries < CRC_TRIES;
         self.crc = crc;
         self.out.push(if crc { CRC_REQUEST } else { NAK });
         self.start_tries += 1;
@@ -253,6 +287,9 @@ impl Receiver {
     /// asked for the block again then, unless this was noise before it
     /// started (`heard_block` false): a NAK would pick its checksum mode.
     fn start_purge(&mut self, heard_block: bool) {
+        if heard_block {
+            self.note_damage();
+        }
         self.rx.clear();
         self.eot_seen = false;
         self.purge = if heard_block || self.got_first || self.files_done > 0 {
@@ -282,7 +319,12 @@ impl Receiver {
         }
         match parse(&self.rx, crc) {
             Parsed::More => {}
-            Parsed::Bad => self.start_purge(true),
+            Parsed::Bad => {
+                if crc {
+                    self.crc_sender = true;
+                }
+                self.start_purge(true);
+            }
             Parsed::Good(block) => {
                 self.rx.clear();
                 self.crc = crc;
@@ -304,11 +346,31 @@ impl Receiver {
                 Parsed::More => {}
             }
         }
-        // A truncated first block: the sender will send it again.
+        // A truncated first block: the sender will send it again. One that
+        // came on a CRC request and was long enough for a block is the proof
+        // of a CRC sender (see `crc_sender`).
+        if self.crc && self.rx.len() > SHORT_BLOCK {
+            self.crc_sender = true;
+        }
+        self.note_damage();
         self.rx.clear();
     }
 
+    /// A block was heard that cannot be used. Its number is known when the
+    /// header came whole and sound.
+    fn note_damage(&mut self) {
+        let claim = match (self.rx.get(1), self.rx.get(2)) {
+            (Some(&number), Some(&complement)) if number == !complement => Lost::Block(number),
+            _ => Lost::Unknown,
+        };
+        // Two damaged blocks at once cannot be told apart: the first stays.
+        if !matches!(self.lost, Lost::Block(_)) {
+            self.lost = claim;
+        }
+    }
+
     fn on_block(&mut self, block: Block, now: Instant) {
+        self.lost = self.lost.after_block(block.number);
         if self.header_phase {
             if block.number == 0 {
                 self.on_header(&block.data, now);
@@ -325,7 +387,18 @@ impl Receiver {
             self.retries = 0;
             self.acknowledge(now);
         } else if block.number == self.expected.wrapping_sub(1) {
-            // The sender did not see the ACK and sent the block again.
+            // The sender did not see the ACK and sent the block again: the
+            // very same block. Another one with that number is a stretch of
+            // the line that repeated and read as a block (its number and
+            // data from different places), which was stored; the file may
+            // already be wrong, so the transfer ends.
+            let repeat = self
+                .incoming
+                .as_ref()
+                .is_none_or(|i| i.pending.is_empty() || i.pending == block.data);
+            if !repeat {
+                return self.fail("Block repeated with other data", true);
+            }
             self.acknowledge(now);
         } else {
             self.fail("Blocks out of sequence", true);
@@ -374,18 +447,30 @@ impl Receiver {
             if self.files_done > 0 {
                 self.out.push(ACK);
             }
+        } else if self.eot_seen && self.eot_nak_out {
+            // A sender repeats its EOT only after our NAK reached it, and
+            // that NAK is still here: this is data of a block that lost its
+            // start (two bytes 0x04 in a row), not the end of the file.
+            self.start_purge(false);
         } else if self.eot_seen {
             self.end_file(now);
         } else {
             // Answer the first EOT with NAK: a stray 0x04 in damaged data
             // must not end the file.
             self.eot_seen = true;
+            self.eot_nak_out = true;
             self.out.push(NAK);
             self.deadline = now + IDLE_TIMEOUT;
         }
     }
 
     fn end_file(&mut self, now: Instant) {
+        if self.lost != Lost::Nothing {
+            // A block was damaged and never came again, yet the sender went
+            // on to the end (it took the ACK of a repeated block for the
+            // ACK of that one): the file has a hole.
+            return self.fail("A block was lost before the end of the file", true);
+        }
         if let Err(error) = self.close_file() {
             return self.fail(error, true);
         }
@@ -453,6 +538,7 @@ impl Receiver {
                 self.send_start(now);
             }
         } else if !self.rx.is_empty() && quiet {
+            self.note_damage();
             self.rx.clear();
             self.nak(now);
         } else if self.rx.is_empty() && now >= self.deadline {
@@ -482,6 +568,7 @@ impl Transfer for Receiver {
     }
 
     fn take_output(&mut self) -> Vec<u8> {
+        self.eot_nak_out = false;
         std::mem::take(&mut self.out)
     }
 

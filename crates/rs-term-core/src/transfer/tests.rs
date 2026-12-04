@@ -170,6 +170,16 @@ fn failed(status: &TransferStatus) -> &str {
     }
 }
 
+/// Two EOTs as a sender sends them: the second after the receiver's answer to
+/// the first. Everything the receiver wrote on the way, the answers included.
+fn feed_eots(receiver: &mut dyn Transfer, now: Instant) -> Vec<u8> {
+    receiver.feed(&[EOT], now);
+    let mut out = receiver.take_output();
+    receiver.feed(&[EOT], now);
+    out.extend(receiver.take_output());
+    out
+}
+
 fn has_cancel(bytes: &[u8]) -> bool {
     bytes.windows(2).any(|pair| pair == [CAN, CAN])
 }
@@ -257,6 +267,35 @@ fn xmodem_falls_back_to_the_checksum_after_three_crc_requests() {
     assert_eq!(&asked[..4], [CRC_REQUEST, CRC_REQUEST, CRC_REQUEST, NAK]);
     assert_eq!(checksum_blocks, 3);
     assert_eq!(fs::read(&dst).unwrap(), data);
+}
+
+/// A cut-short CRC block proves the sender answers `C`: a checksum-only one
+/// sends nothing before the first NAK. Falling back to the checksum then
+/// would let a CRC block that lost one byte through as a checksum block (one
+/// in 256), so the receiver keeps asking for CRC.
+#[test]
+fn xmodem_does_not_fall_back_to_the_checksum_once_a_crc_block_was_heard() {
+    let dir = TempDir::new();
+    let dst = dir.path("dst.bin");
+    let t0 = Instant::now();
+    let mut receiver = start(Protocol::Xmodem, recv_job(&dst), t0).unwrap();
+    assert_eq!(receiver.take_output(), [CRC_REQUEST]);
+    let data = (0..SHORT_BLOCK).map(|i| i as u8).collect::<Vec<_>>();
+    let block = encode(1, &data, true);
+    receiver.feed(&block[..block.len() - 1], t0);
+    let mut asked = Vec::new();
+    for second in [1, 3, 6, 9, 12] {
+        receiver.poll(t0 + Duration::from_secs(second));
+        asked.extend(receiver.take_output());
+    }
+    assert_eq!(asked, [CRC_REQUEST; 4]);
+    // What a checksum block holds can no longer be taken for the first one.
+    let late = t0 + Duration::from_secs(12);
+    receiver.feed(&encode(1, &data, false), late);
+    receiver.poll(late + Duration::from_secs(1));
+    assert!(!receiver.take_output().contains(&ACK));
+    receiver.feed(&block, late + Duration::from_secs(1));
+    assert_eq!(receiver.take_output(), [ACK]);
 }
 
 #[test]
@@ -601,8 +640,7 @@ fn a_ymodem_file_shorter_than_announced_fails_and_is_removed() {
     receiver.feed(&encode(0, &ymodem::header("a.bin", 300, 0), true), now);
     assert_eq!(receiver.take_output(), [ACK, CRC_REQUEST]);
     receiver.feed(&encode(1, &[7; SHORT_BLOCK], true), now);
-    receiver.feed(&[EOT], now);
-    receiver.feed(&[EOT], now);
+    feed_eots(&mut *receiver, now);
     assert!(failed(&receiver.poll(now)).contains("received 128 of 300 bytes"));
     assert!(!out.join("a.bin").exists());
 }
@@ -723,7 +761,7 @@ fn a_peer_time_the_platform_cannot_hold_is_skipped() {
     let mut data = b"abc".to_vec();
     data.resize(SHORT_BLOCK, SUB);
     receiver.feed(&encode(1, &data, true), now);
-    receiver.feed(&[EOT, EOT], now);
+    feed_eots(&mut *receiver, now);
     receiver.feed(&encode(0, &[0; SHORT_BLOCK], true), now);
     assert!(matches!(receiver.poll(now), TransferStatus::Done(_)));
     assert_eq!(fs::read(out.join("a.bin")).unwrap(), b"abc");
@@ -898,8 +936,7 @@ fn a_crc_block_is_read_as_one_after_the_receiver_asked_for_the_checksum() {
     assert_eq!(receiver.take_output(), [NAK]);
     receiver.feed(&encode(1, &data, true), quiet);
     assert_eq!(receiver.take_output(), [ACK]);
-    receiver.feed(&[EOT], quiet);
-    receiver.feed(&[EOT], quiet);
+    feed_eots(&mut *receiver, quiet);
     assert!(matches!(receiver.poll(quiet), TransferStatus::Done(_)));
     assert_eq!(fs::read(&dst).unwrap(), data);
 }
@@ -913,9 +950,8 @@ fn a_ymodem_receiver_keeps_asking_for_the_next_header_until_the_closing_one() {
     receiver.take_output();
     receiver.feed(&encode(0, &ymodem::header("a.bin", 4, 0), true), t0);
     receiver.feed(&encode(1, &[7; SHORT_BLOCK], true), t0);
-    receiver.feed(&[EOT, EOT], t0);
     assert_eq!(
-        receiver.take_output(),
+        feed_eots(&mut *receiver, t0),
         [ACK, CRC_REQUEST, ACK, NAK, ACK, CRC_REQUEST]
     );
     // No header for 55 seconds: still waiting, and asking.
@@ -940,7 +976,7 @@ fn a_ymodem_receiver_keeps_asking_for_the_next_header_until_the_closing_one() {
     receiver.take_output();
     receiver.feed(&encode(0, &ymodem::header("b.bin", 4, 0), true), t0);
     receiver.feed(&encode(1, &[9; SHORT_BLOCK], true), t0);
-    receiver.feed(&[EOT, EOT], t0);
+    feed_eots(&mut *receiver, t0);
     let end = receiver.poll(t0 + Duration::from_secs(60));
     assert_eq!(failed(&end), "Timed out waiting for the sender");
     assert_eq!(fs::read(other.join("b.bin")).unwrap(), [9; 4]);
@@ -957,6 +993,7 @@ fn bytes_after_the_final_frame_are_left_to_the_terminal() {
     receiver.take_output();
     receiver.feed(&encode(1, &[b'x'; SHORT_BLOCK], true), now);
     assert_eq!(receiver.feed(&[EOT], now), 1);
+    receiver.take_output();
     assert_eq!(receiver.feed(&[EOT, b'o', b'k'], now), 1);
     assert!(matches!(receiver.poll(now), TransferStatus::Done(_)));
     assert_eq!(receiver.feed(b"ok", now), 0);
@@ -980,4 +1017,155 @@ fn bytes_after_the_final_frame_are_left_to_the_terminal() {
     assert_eq!(sender.take_output(), [EOT]);
     assert_eq!(sender.feed(&[ACK, b'l', b'o'], now), 1);
     assert!(matches!(sender.poll(now), TransferStatus::Done(_)));
+}
+
+/// Damage to the bytes on their way to the receiver, by position in the
+/// stream the sender wrote: `drop` (position, count) loses bytes, `repeat`
+/// (position, count) sends that many bytes twice, one run after the other.
+#[derive(Default)]
+struct Damage {
+    drop: Option<(usize, usize)>,
+    repeat: Option<(usize, usize)>,
+    position: usize,
+    drop_left: usize,
+    repeat_left: usize,
+    run: Vec<u8>,
+}
+
+impl Damage {
+    fn carry(&mut self, bytes: Vec<u8>) -> Vec<u8> {
+        let mut carried = Vec::new();
+        for byte in bytes {
+            let here = self.position;
+            self.position += 1;
+            if let Some((_, n)) = self.drop.filter(|&(at, _)| at == here) {
+                self.drop_left = n;
+            }
+            if let Some((_, n)) = self.repeat.filter(|&(at, _)| at == here) {
+                self.repeat_left = n;
+                self.run.clear();
+            }
+            if self.drop_left > 0 {
+                self.drop_left -= 1;
+                continue;
+            }
+            carried.push(byte);
+            if self.repeat_left > 0 {
+                self.run.push(byte);
+                self.repeat_left -= 1;
+                if self.repeat_left == 0 {
+                    carried.append(&mut self.run);
+                }
+            }
+        }
+        carried
+    }
+}
+
+/// A transfer of `data` over XMODEM whose bytes to the receiver are damaged;
+/// the receiver's end and the file `dst.bin` it leaves behind, if any.
+fn damaged_xmodem(data: &[u8], mut damage: Damage) -> (TransferStatus, Option<Vec<u8>>) {
+    let dir = TempDir::new();
+    let src = dir.file("src.bin", data);
+    let dst = dir.path("dst.bin");
+    let mut link = pair(Protocol::Xmodem, send_job(&[&src]), recv_job(&dst));
+    let (_, received) = link.drive(|way, bytes| match way {
+        Way::ToReceiver => damage.carry(bytes),
+        Way::ToSender => bytes,
+    });
+    (received, fs::read(&dst).ok())
+}
+
+/// A run of bytes that repeats on the wire can read as a block of its own:
+/// repeating the 133 bytes from the third byte of block 1 puts `SOH 02 FD`
+/// in front of block 1's data and CRC, a sound block that is numbered 2. The
+/// real block 2 then arrives as the "repeat" of the block before it, and
+/// must not be taken for one: its data differs from what was stored.
+#[test]
+fn a_block_that_repeats_the_number_of_the_last_with_other_data_is_no_retransmission() {
+    let (received, left) = damaged_xmodem(
+        &pattern(897),
+        Damage {
+            repeat: Some((3, 133)),
+            ..Damage::default()
+        },
+    );
+    assert!(failed(&received).contains("other data"), "{received:?}");
+    assert_eq!(left, None, "a failed receive leaves no file");
+}
+
+/// Block 2 repeats while block 3 is on its way, and block 3 loses its first
+/// data byte. The sender takes the ACK of the repeated block 2 for the ACK of
+/// block 3 and sends EOT, but block 3 never arrived: the receiver may not end
+/// the file.
+#[test]
+fn a_late_duplicate_ack_cannot_end_the_file_before_a_damaged_block_came_again() {
+    let (received, left) = damaged_xmodem(
+        &pattern(300),
+        Damage {
+            repeat: Some((134, 133)),
+            drop: Some((269, 1)),
+            ..Damage::default()
+        },
+    );
+    assert!(failed(&received).contains("lost"), "{received:?}");
+    assert_eq!(left, None, "a failed receive leaves no file");
+}
+
+/// Block 2 is cut short and its repeat loses its start; what is left begins
+/// with two bytes of data that are EOT. They arrive before the NAK for the
+/// first one could have reached the sender, so they are not the end of the
+/// file: block 2 is asked for again and comes whole.
+#[test]
+fn two_eots_in_a_row_before_the_nak_are_data_not_the_end_of_the_file() {
+    let mut data = pattern(155);
+    data[153] = EOT;
+    data[154] = EOT;
+    let (received, left) = damaged_xmodem(
+        &data,
+        Damage {
+            drop: Some((255, 39)),
+            ..Damage::default()
+        },
+    );
+    done(&received);
+    assert_eq!(left, Some(data));
+}
+
+/// The repeated stretch reads as block 3 (block 2's data and CRC behind
+/// block 3's header) and is stored; the real block 3 then loses its first data
+/// byte. The sender took the ACK of the false block 3 for the real one and
+/// goes on, so the later blocks come, but the real block 3 never does.
+#[test]
+fn a_damaged_block_is_not_made_up_for_by_the_blocks_after_it() {
+    let (received, left) = damaged_xmodem(
+        &pattern(641),
+        Damage {
+            repeat: Some((136, 133)),
+            drop: Some((269, 1)),
+            ..Damage::default()
+        },
+    );
+    assert!(failed(&received).contains("lost"), "{received:?}");
+    assert_eq!(left, None, "a failed receive leaves no file");
+}
+
+/// The first block is cut short and its repeat loses its start; what is left
+/// begins with a CAN and two data bytes that are EOT. Same as above, with no
+/// block yet received.
+#[test]
+fn two_eots_in_a_row_are_not_the_end_of_a_file_whose_first_block_was_cut() {
+    let mut data = pattern(6);
+    data[3] = CAN;
+    data[4] = EOT;
+    data[5] = EOT;
+    let (received, left) = damaged_xmodem(
+        &data,
+        Damage {
+            drop: Some((110, 29)),
+            ..Damage::default()
+        },
+    );
+    done(&received);
+    assert_eq!(left, Some(data));
 }

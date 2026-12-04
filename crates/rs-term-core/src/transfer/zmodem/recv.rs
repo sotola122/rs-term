@@ -53,7 +53,9 @@ pub(super) struct Receiver {
     flags: u8,
     buf: u16,
     out: Vec<u8>,
-    /// The last frame sent, repeated on ZNAK and timeouts.
+    /// The last frame sent, repeated on ZNAK and timeouts. A ZNAK of ours is
+    /// never kept: the sender answers it with its last frame, and repeating
+    /// the ZNAK to that frame would loop for ever.
     ctl: Vec<u8>,
     expect: Expect,
     cur: Option<Incoming>,
@@ -104,7 +106,9 @@ impl Receiver {
         let mut frame = Vec::new();
         self.enc.hex_header(&mut frame, h);
         self.out.extend_from_slice(&frame);
-        self.ctl = frame;
+        if h.kind != ZNAK {
+            self.ctl = frame;
+        }
         self.since = self.now;
     }
 
