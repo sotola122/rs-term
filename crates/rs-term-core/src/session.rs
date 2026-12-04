@@ -10,52 +10,44 @@
 //! command sender is dropped and the thread is reaped by `tick`. Only
 //! `close` (and `Drop`) wait, and only for `CLOSE_WAIT`, so the port is
 //! really released before the process exits.
+//!
+//! A port can also be closed and reopened by the session itself. With
+//! `set_reconnect` a lost port makes the link `Waiting`; `release` hands the
+//! port over to another program the same way. The core never opens in the
+//! background: the frontend polls `due_reopen`, runs the returned
+//! `PendingOpen` on its open thread and hands the result to `finish_connect`,
+//! exactly like a manual connect. A failed attempt stays `Waiting`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use futures_channel::mpsc::{Receiver, UnboundedReceiver};
-
 use crate::codec::{self, Newline, PastePiece, SessionEncoding};
+use crate::config::BackspaceKey;
 use crate::error::{LogError, OpenError, PortError, SessionError};
 use crate::log::{LogCommand, LogEngine, LogSession};
-use crate::screen::{Screen, ScreenSnapshot};
-use crate::serial::{self, Command, PortIo, SerialParams, WorkerHandle};
+use crate::screen::{
+    DeviceEvents, Screen, ScreenSnapshot, SearchStatus, TermModes, TextAtom, Viewport,
+};
+#[cfg(test)]
+use crate::serial::PortIo;
+use crate::serial::{self, Command, ModemLines, Readiness, SerialParams, WorkerHandle};
+use crate::theme::{default_palette, TerminalPalette};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Input {
-    Key(KeyInput),
-    Text(String),
-    Bytes(Vec<u8>),
-    Break { hold: Duration },
-    Cancel,
-}
+mod input;
+mod link;
+#[cfg(test)]
+mod tests;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Up,
-    Down,
-    Left,
-    Right,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyInput {
-    Enter,
-    Backspace,
-    Delete,
-    Tab,
-    Escape,
-    Char(char),
-    Ctrl(char),
-    Alt(char),
-    Arrow(Direction),
-    Home,
-    End,
-    Function(u8),
-}
+pub use input::{
+    encode_key, encode_mouse, focus_report, line_to_viewport, viewport_to_line, Direction, Input,
+    KeyInput, KeypadKey, Modifiers, MouseButton, MouseKind, MouseReport,
+};
+use link::{
+    join_bounded, Opener, Recovery, Wait, BLIND_EVERY, CLOSE_WAIT, PROBE_EVERY, SHUTDOWN_WAIT,
+};
+pub use link::{EventRx, IoEvent, Link, OpenedPort, PendingOpen, ReconnectPolicy, WaitReason};
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -65,6 +57,11 @@ pub struct SessionConfig {
     pub local_echo: bool,
     /// Ambiguous-width characters take two cells (already resolved).
     pub ambiguous_wide: bool,
+    /// The byte the Backspace key sends.
+    pub backspace: BackspaceKey,
+    /// The theme colors a color query (OSC 4, 10, 11, 12 with `?`) answers
+    /// when the remote has not changed them.
+    pub palette: TerminalPalette,
 }
 
 impl Default for SessionConfig {
@@ -79,6 +76,8 @@ impl Default for SessionConfig {
             newline: Newline::default(),
             local_echo: false,
             ambiguous_wide: false,
+            backspace: BackspaceKey::Bs,
+            palette: default_palette(),
         }
     }
 }
@@ -88,125 +87,6 @@ pub struct ScreenConfig {
     pub columns: usize,
     pub rows: usize,
     pub scrollback: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Link {
-    Disconnected,
-    Opening {
-        params: SerialParams,
-    },
-    Open {
-        params: SerialParams,
-    },
-    Lost {
-        params: SerialParams,
-        error: PortError,
-    },
-}
-
-/// Events of one open port. Status events (loss, failures, pins, dropped
-/// count) come first and never wait behind a full data channel.
-pub struct EventRx {
-    data: Receiver<IoEvent>,
-    status: UnboundedReceiver<IoEvent>,
-}
-
-impl EventRx {
-    fn new(channels: serial::Channels) -> Self {
-        Self {
-            data: channels.data,
-            status: channels.status,
-        }
-    }
-
-    /// The next event without waiting. `None` means nothing is queued now.
-    pub fn try_recv(&mut self) -> Option<IoEvent> {
-        if let Ok(event) = self.status.try_recv() {
-            return Some(event);
-        }
-        self.data.try_recv().ok()
-    }
-
-    /// Both channels are closed and empty. A queued event is consumed.
-    #[cfg(test)]
-    fn is_closed(&mut self) -> bool {
-        matches!(self.status.try_recv(), Err(error) if error.is_closed())
-            && matches!(self.data.try_recv(), Err(error) if error.is_closed())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IoEvent {
-    Data(Vec<u8>),
-    PortLost(PortError),
-    CommandFailed(PortError),
-    /// The port refused a parameter change. The session reverts its
-    /// parameters to the values that were in effect before.
-    ApplyFailed(PortError),
-    Dropped {
-        bytes: u64,
-    },
-}
-
-/// A port open that has been started on the UI thread. `open` blocks and
-/// may run on any thread.
-pub struct PendingOpen {
-    params: SerialParams,
-    generation: u64,
-    previous: Vec<JoinHandle<()>>,
-    opener: Opener,
-}
-
-type Opener = Box<dyn FnOnce(&SerialParams) -> Result<Box<dyn PortIo>, PortError> + Send>;
-
-/// The result of `PendingOpen::open`, to be handed to `finish_connect`.
-pub struct OpenedPort {
-    params: SerialParams,
-    generation: u64,
-    result: Result<Box<dyn PortIo>, PortError>,
-}
-
-impl PendingOpen {
-    pub fn params(&self) -> &SerialParams {
-        &self.params
-    }
-
-    /// Blocking. Waits up to two seconds for a previous thread of the previous
-    /// connection to release the port, then opens.
-    pub fn open(self) -> OpenedPort {
-        join_bounded(self.previous, SHUTDOWN_WAIT);
-        let result = (self.opener)(&self.params);
-        OpenedPort {
-            params: self.params,
-            generation: self.generation,
-            result,
-        }
-    }
-}
-
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-/// How long `close` waits for port threads. The worker wakes at least every
-/// read timeout, so a healthy one ends in a few tens of milliseconds.
-const CLOSE_WAIT: Duration = Duration::from_secs(1);
-
-/// Join the threads that finish within `wait` in total. A thread still
-/// running after that is given up (detached), never waited for. Returns how
-/// many were given up.
-fn join_bounded(handles: Vec<JoinHandle<()>>, wait: Duration) -> usize {
-    let deadline = Instant::now() + wait;
-    let mut given_up = 0;
-    for handle in handles {
-        while !handle.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if handle.is_finished() {
-            let _ = handle.join();
-        } else {
-            given_up += 1;
-        }
-    }
-    given_up
 }
 
 /// How a status-line message is drawn (design §5.3).
@@ -258,6 +138,7 @@ pub struct Session {
     encoding: SessionEncoding,
     newline: Newline,
     local_echo: bool,
+    backspace: BackspaceKey,
     link: Link,
     params: SerialParams,
     worker: Option<WorkerHandle>,
@@ -274,6 +155,20 @@ pub struct Session {
     /// Bytes the port threads of every connection have written. Shared with
     /// the workers, so a disconnect or a cancel needs no bookkeeping.
     tx_bytes: Arc<AtomicU64>,
+    recovery: Recovery,
+    /// Title, bell and clipboard events since `take_device_events`.
+    device: DeviceEvents,
+    /// Decoded received text for `take_rx_text`, while the tap is on.
+    rx_tap: Option<String>,
+    /// Raw received bytes for `take_raw_rx`, while a transfer owns the line.
+    raw_capture: Option<Vec<u8>>,
+    /// The input modem lines last reported by the open port.
+    modem: Option<ModemLines>,
+    /// A file transfer owns the transmit side (`reserve_tx`).
+    tx_lease: bool,
+    /// Total bytes handed to the port thread; with `tx_bytes` it gives the
+    /// bytes still in flight.
+    tx_queued: u64,
 }
 
 impl Session {
@@ -285,12 +180,14 @@ impl Session {
             config.encoding,
             config.newline,
             config.ambiguous_wide,
+            config.palette,
         );
         Self {
             screen,
             encoding: config.encoding,
             newline: config.newline,
             local_echo: config.local_echo,
+            backspace: config.backspace,
             link: Link::Disconnected,
             params: SerialParams::default(),
             worker: None,
@@ -304,7 +201,40 @@ impl Session {
             info_ttl: INFO_NOTE_TTL,
             rx_bytes: 0,
             tx_bytes: Arc::new(AtomicU64::new(0)),
+            recovery: Recovery::default(),
+            device: DeviceEvents::default(),
+            rx_tap: None,
+            raw_capture: None,
+            modem: None,
+            tx_lease: false,
+            tx_queued: 0,
         }
+    }
+
+    /// Collect the decoded received text for `take_rx_text` (macros and the
+    /// control endpoint read it). Off drops what was collected.
+    pub fn set_rx_tap(&mut self, on: bool) {
+        self.rx_tap = on.then(String::new);
+    }
+
+    /// Text received since the last call while the tap is on.
+    pub fn take_rx_text(&mut self) -> String {
+        self.rx_tap.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// While on, received bytes bypass the screen and the text log and are
+    /// kept for `take_raw_rx` (a file transfer owns the line). The binary log
+    /// and the RX counter still see them. Off drops what was kept.
+    pub fn set_raw_capture(&mut self, on: bool) {
+        self.raw_capture = on.then(Vec::new);
+    }
+
+    /// Bytes received since the last call while raw capture is on.
+    pub fn take_raw_rx(&mut self) -> Vec<u8> {
+        self.raw_capture
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub fn rx_bytes(&self) -> u64 {
@@ -313,6 +243,63 @@ impl Session {
 
     pub fn tx_bytes(&self) -> u64 {
         self.tx_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Give a file transfer the transmit side of the port. While reserved,
+    /// keys, pastes, paced sends, `Input::Bytes`, break and cancel are
+    /// refused with `LineBusy`, mouse and focus reports and terminal replies
+    /// are dropped, and only `send_reserved` writes. Refused with `LineBusy`
+    /// when it is reserved already or when earlier writes (a paced send, a
+    /// backlog) have not gone out yet: `Input::Cancel` first to drop them.
+    pub fn reserve_tx(&mut self) -> Result<(), SessionError> {
+        if self.tx_lease || self.tx_in_flight() > 0 {
+            return Err(SessionError::LineBusy);
+        }
+        self.tx_lease = true;
+        Ok(())
+    }
+
+    /// Give the transmit side back to the keyboard. Whatever the owner still
+    /// has queued goes out; `cancel_reserved_tx` drops it first.
+    pub fn release_tx(&mut self) {
+        self.tx_lease = false;
+    }
+
+    pub fn tx_reserved(&self) -> bool {
+        self.tx_lease
+    }
+
+    /// Write `bytes` as the owner of the line (like `Input::Bytes`, but
+    /// allowed while reserved).
+    pub fn send_reserved(&mut self, bytes: Vec<u8>) -> Result<(), SessionError> {
+        let mut chunks = Vec::new();
+        push_chunks(&mut chunks, bytes);
+        self.write_chunks(chunks).map(|_| ())
+    }
+
+    /// Drop every byte the port has not written yet, so that what
+    /// `send_reserved` queues next is the next thing on the wire (an abort
+    /// sequence must not wait behind a stale data block).
+    pub fn cancel_reserved_tx(&mut self) -> Result<(), SessionError> {
+        self.cancel_writes()
+    }
+
+    /// Bytes handed to the port thread that it has not written yet.
+    pub fn tx_in_flight(&self) -> usize {
+        self.tx_queued.saturating_sub(self.tx_bytes()) as usize
+    }
+
+    /// The most the owner of the line should keep in flight: about one
+    /// second of the current baud rate (ten bits a byte), at least 1 KiB and
+    /// at most 16 KiB.
+    pub fn tx_window(&self) -> usize {
+        (self.params.baud_rate / 10).clamp(1024, 16 * 1024) as usize
+    }
+
+    /// The line has room for more of the owner's output: fewer than
+    /// `tx_window` bytes are in flight.
+    pub fn tx_has_room(&self) -> bool {
+        self.tx_in_flight() < self.tx_window()
     }
 
     /// Move to `Opening` and return the blocking part.
@@ -328,6 +315,13 @@ impl Session {
         if matches!(self.link, Link::Opening { .. } | Link::Open { .. }) {
             return Err(OpenError::AlreadyOpen);
         }
+        self.recovery.wait = None;
+        Ok(self.start_open(serial, opener))
+    }
+
+    /// The part of a connect that a retry shares: stop the old thread, move
+    /// to `Opening` and hand out the blocking half.
+    fn start_open(&mut self, serial: SerialParams, opener: Opener) -> PendingOpen {
         self.stop_worker();
         self.reset_stream();
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -337,12 +331,12 @@ impl Session {
         self.params = serial.clone();
         let previous = self.reaping.drain(..).map(|(handle, _)| handle).collect();
         self.reap_warned = false;
-        Ok(PendingOpen {
+        PendingOpen {
             params: serial,
             generation,
             previous,
             opener,
-        })
+        }
     }
 
     /// Finish an open on the UI thread. An open that was overtaken by a
@@ -357,15 +351,10 @@ impl Session {
                 let (worker, channels) =
                     match serial::spawn(port, current, Arc::clone(&self.tx_bytes)) {
                         Ok(started) => started,
-                        Err(error) => {
-                            self.link = Link::Disconnected;
-                            let error = OpenError::Port(error);
-                            self.note =
-                                Some(Message::error(format!("{}: {error}", opened.params.path)));
-                            return Err(error);
-                        }
+                        Err(error) => return Err(self.open_failed(&opened.params.path, error)),
                     };
                 self.worker = Some(worker);
+                self.recovery.wait = None;
                 // A line setting changed while the port was opening (the
                 // baud dialog) waits in `self.params`; the port was opened
                 // with the older values, so apply the wanted ones now.
@@ -385,13 +374,48 @@ impl Session {
                 self.note = None;
                 Ok(EventRx::new(channels))
             }
-            Err(error) => {
-                self.link = Link::Disconnected;
-                let error = OpenError::Port(error);
-                self.note = Some(Message::error(format!("{}: {error}", opened.params.path)));
-                Err(error)
-            }
+            Err(error) => Err(self.open_failed(&opened.params.path, error)),
         }
+    }
+
+    /// An open failed. A retry of a waiting session goes back to waiting
+    /// with the new error as its reason and starts the settle time again;
+    /// but a retry after a loss ends `Lost` when auto-reconnect was turned
+    /// off meanwhile (a retry after `release` keeps waiting). A first open
+    /// waits the same way when auto-reconnect is on (the port may be busy or
+    /// not plugged in yet), else it ends `Disconnected`.
+    fn open_failed(&mut self, path: &str, error: PortError) -> OpenError {
+        match self.recovery.wait.as_mut() {
+            Some(wait) if !wait.released && !self.recovery.policy.enabled => {
+                self.recovery.wait = None;
+                self.link = Link::Lost {
+                    params: self.params.clone(),
+                    error: error.clone(),
+                };
+            }
+            Some(wait) => {
+                let started = wait.attempt.take().unwrap_or_else(Instant::now);
+                wait.free_since = None;
+                wait.next_try = started + self.recovery.policy.interval;
+                self.link = Link::Waiting {
+                    params: self.params.clone(),
+                    reason: WaitReason::Lost(error.clone()),
+                };
+            }
+            None if self.recovery.policy.enabled => {
+                let params = self.params.clone();
+                let first = Instant::now() + self.recovery.policy.interval;
+                self.start_waiting(
+                    params,
+                    WaitReason::Lost(error.clone()),
+                    Duration::ZERO,
+                    first,
+                );
+            }
+            None => self.link = Link::Disconnected,
+        }
+        self.note = Some(Message::error(format!("{path}: {error}")));
+        OpenError::Port(error)
     }
 
     #[cfg(test)]
@@ -412,6 +436,7 @@ impl Session {
         if matches!(self.link, Link::Opening { .. }) {
             self.generation.fetch_add(1, Ordering::Relaxed);
         }
+        self.recovery.wait = None;
         self.stop_worker();
         self.reset_stream();
         self.link = Link::Disconnected;
@@ -478,13 +503,17 @@ impl Session {
         }
     }
 
-    /// Periodic work, about once a second: flush a quiet log and reap port
+    /// Periodic work, about once a second: flush a quiet log, hand held-back
+    /// commands to a port thread whose queue has room again, and reap port
     /// threads that were asked to stop.
     pub fn tick(&mut self) {
         if self.info_expired() {
             self.clear_note();
         }
         self.log.tick();
+        if let Some(worker) = self.worker.as_mut() {
+            let _ = worker.flush();
+        }
         let now = Instant::now();
         let mut still = Vec::new();
         for (handle, since) in self.reaping.drain(..) {
@@ -506,14 +535,53 @@ impl Session {
     pub fn apply_rx(&mut self, bytes: &[u8]) {
         self.rx_bytes = self.rx_bytes.saturating_add(bytes.len() as u64);
         self.log.record_binary(bytes);
-        let outcome = self.screen.apply_bytes(bytes);
+        if let Some(raw) = self.raw_capture.as_mut() {
+            raw.extend_from_slice(bytes);
+            return;
+        }
+        self.show_rx(bytes);
+    }
+
+    /// Received bytes that a transfer took from the line but did not use
+    /// (what follows its last frame): the terminal gets them now, as if they
+    /// had arrived after the transfer. They were counted and binary-logged
+    /// when they arrived, so neither happens again. Call it after
+    /// `set_raw_capture(false)`.
+    pub fn apply_rx_remainder(&mut self, bytes: &[u8]) {
+        self.show_rx(bytes);
+    }
+
+    fn show_rx(&mut self, bytes: &[u8]) {
+        let mut outcome = self.screen.apply_bytes(bytes);
+        self.device.absorb(&mut outcome);
         self.log.record_text(&outcome.text);
-        for note in outcome.notes {
+        if let Some(tap) = self.rx_tap.as_mut() {
+            tap.extend(outcome.text.iter().filter_map(|atom| match atom {
+                TextAtom::Char(ch) => Some(*ch),
+                TextAtom::Cr => Some('\r'),
+                TextAtom::Lf => Some('\n'),
+                TextAtom::Tab => Some('\t'),
+                TextAtom::Bs => None,
+            }));
+        }
+        self.route_outcome(outcome.notes, outcome.replies, false);
+    }
+
+    /// Show the notes of a screen operation and send its replies. With
+    /// `quiet_closed` a reply that finds no open port is dropped without a
+    /// message: nobody is there to answer.
+    fn route_outcome(&mut self, notes: Vec<String>, replies: Vec<Vec<u8>>, quiet_closed: bool) {
+        for note in notes {
             self.note = Some(Message::error(note));
         }
-        for reply in outcome.replies {
-            if let Err(error) = self.queue_bytes(reply) {
-                self.note = Some(Message::error(error.to_string()));
+        for reply in replies {
+            match self.queue_bytes(reply) {
+                Ok(()) => {}
+                Err(SessionError::NotOpen) if quiet_closed => {}
+                // A transfer owns the line: a device query that reaches the
+                // terminal now goes unanswered.
+                Err(SessionError::LineBusy) => {}
+                Err(error) => self.note = Some(Message::error(error.to_string())),
             }
         }
     }
@@ -526,56 +594,48 @@ impl Session {
         self.send_text(text)
     }
 
+    /// While a transfer owns the line (`reserve_tx`) every sending input is
+    /// refused with `LineBusy`; mouse and focus reports, which nobody asked
+    /// for by hand, are dropped silently.
     pub fn apply_input(&mut self, input: Input) -> Result<(), SessionError> {
         match input {
-            Input::Key(KeyInput::Char(ch)) => {
-                let text = ch.to_string();
-                let bytes = codec::encode(self.encoding, &text)
-                    .map_err(|ch| SessionError::Unmappable { ch })?;
-                self.queue_encoded(&text, &bytes)
-            }
-            Input::Key(KeyInput::Alt(ch)) => {
-                let encoded = codec::encode(self.encoding, &ch.to_string())
-                    .map_err(|ch| SessionError::Unmappable { ch })?;
-                let mut bytes = vec![0x1B];
-                bytes.extend(encoded);
-                self.queue_bytes(bytes)
-            }
-            Input::Key(KeyInput::Enter) => {
-                // Enter jumps back to the latest output; other keys do not.
-                self.screen.scroll_bottom();
-                let bytes = codec::transmit_newline(self.newline.transmit).to_vec();
-                self.queue_bytes(bytes)?;
-                if self.local_echo {
-                    self.screen.echo_newline();
-                }
-                Ok(())
-            }
-            Input::Key(key) => {
-                let bytes = key_bytes(&key, self.screen.app_cursor())?;
-                self.queue_bytes(bytes)
-            }
+            Input::Mouse(_) | Input::Focus(_) if self.tx_lease => Ok(()),
+            Input::Key(key) => self.send_key(key),
+            Input::Mouse(report) => self.send_mouse(report),
+            Input::Focus(gained) => self.send_focus(gained),
             Input::Text(text) => self.send_text(&text).map(|_| ()),
             Input::Bytes(bytes) => self.queue_bytes(bytes),
-            Input::Break { hold } => self.send_command(Command::Break { hold }),
+            Input::Break { hold } => {
+                self.ensure_tx_free()?;
+                self.send_command(Command::Break { hold })
+            }
             Input::Cancel => {
-                let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-                self.send_command(Command::Cancel { generation })
+                self.ensure_tx_free()?;
+                self.cancel_writes()
             }
         }
     }
 
+    /// The port is gone. With auto-reconnect on the link waits to reopen
+    /// (`Waiting`), otherwise it stays `Lost`.
     pub fn note_port_lost(&mut self, error: PortError) {
-        if let Link::Open { params } = &self.link {
-            self.link = Link::Lost {
-                params: params.clone(),
-                error: error.clone(),
-            };
-            self.note = Some(Message::error(error.to_string()));
+        let Link::Open { params } = &self.link else {
+            return;
+        };
+        let params = params.clone();
+        self.note = Some(Message::error(error.to_string()));
+        if self.recovery.policy.enabled {
+            let first = Instant::now() + self.recovery.policy.interval;
+            self.start_waiting(params, WaitReason::Lost(error), Duration::ZERO, first);
+        } else {
+            self.link = Link::Lost { params, error };
         }
     }
 
     pub fn note_command_failed(&mut self, error: PortError) {
+        // The port thread dropped what it had waiting (a failed or timed-out
+        // write), so nothing is in flight any more.
+        self.tx_queued = self.tx_bytes();
         self.note = Some(Message::error(error.to_string()));
     }
 
@@ -604,21 +664,210 @@ impl Session {
             }
             IoEvent::CommandFailed(error) => self.note_command_failed(error),
             IoEvent::ApplyFailed(error) => self.note_apply_failed(error),
-            IoEvent::Dropped { bytes } => self.note_dropped(bytes),
+            IoEvent::ModemLines(lines) => self.modem = Some(lines),
         }
     }
 
-    pub fn note_dropped(&mut self, bytes: u64) {
-        self.note = Some(Message::warn(format!(
-            "Receiving too fast; dropped {bytes} bytes in total"
-        )));
+    /// The input modem lines of the open port (CTS, DSR, CD, RI). `None`
+    /// while disconnected or when the port has no modem lines to read.
+    pub fn modem_lines(&self) -> Option<ModemLines> {
+        self.modem
     }
 
-    /// Stop the port thread and keep `Link::Lost`. `disconnect` is the
-    /// transition back to `Disconnected`.
+    /// Stop the port thread and keep the link as `note_port_lost` left it
+    /// (`Lost` or `Waiting`). `disconnect` is the transition back to
+    /// `Disconnected`.
     pub fn release_port(&mut self) {
         self.stop_worker();
         self.reset_stream();
+    }
+
+    /// Turn auto-reconnect on or off. Turning it off makes a session that
+    /// waits after a loss `Lost` again, and stops a retry in flight from
+    /// waiting again when it fails (`open_failed`); turning it on makes a
+    /// `Lost` one wait. A session waiting because of `release` is not
+    /// affected, nor is a failed retry of one.
+    pub fn set_reconnect(&mut self, policy: ReconnectPolicy) {
+        self.recovery.policy = policy;
+        let after_loss = self
+            .recovery
+            .wait
+            .as_ref()
+            .is_some_and(|wait| !wait.released);
+        match self.link.clone() {
+            Link::Waiting {
+                params,
+                reason: WaitReason::Lost(error),
+            } if !policy.enabled && after_loss => {
+                self.recovery.wait = None;
+                self.link = Link::Lost { params, error };
+            }
+            Link::Lost { params, error } if policy.enabled => {
+                let first = Instant::now() + policy.interval;
+                self.start_waiting(params, WaitReason::Lost(error), Duration::ZERO, first);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn reconnect_policy(&self) -> ReconnectPolicy {
+        self.recovery.policy
+    }
+
+    /// Hand the port over to another program: close it and wait. The port
+    /// is reopened once the device exists and no other process has had it
+    /// open for `settle` without a break (`due_reopen`); with an unchanged
+    /// free port that is `settle` after this call. Works from any state but
+    /// `Disconnected`; `disconnect` cancels the wait.
+    pub fn release(&mut self, settle: Duration) -> Result<(), SessionError> {
+        let params = match &self.link {
+            Link::Open { params }
+            | Link::Opening { params }
+            | Link::Lost { params, .. }
+            | Link::Waiting { params, .. } => params.clone(),
+            Link::Disconnected => return Err(SessionError::NotOpen),
+        };
+        if matches!(self.link, Link::Opening { .. }) {
+            // The open that is running finds itself overtaken.
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stop_worker();
+        self.reset_stream();
+        self.start_waiting(params, WaitReason::Released, settle, Instant::now());
+        self.set_message(Message::info("Port released; reopens once it is free"));
+        Ok(())
+    }
+
+    fn start_waiting(
+        &mut self,
+        params: SerialParams,
+        reason: WaitReason,
+        settle: Duration,
+        next_try: Instant,
+    ) {
+        let released = matches!(reason, WaitReason::Released);
+        self.link = Link::Waiting { params, reason };
+        self.recovery.wait = Some(Wait {
+            settle,
+            next_try,
+            next_probe: Instant::now(),
+            free_since: None,
+            attempt: None,
+            next_blind: Instant::now(),
+            released,
+        });
+    }
+
+    /// Poll while the link is `Waiting`: `Some` when it is time to reopen the
+    /// port. Run `PendingOpen::open` off the UI thread and give the result to
+    /// `finish_connect`. The attempt is due when the retry interval has
+    /// passed, the device exists, no other process holds it, and (after
+    /// `release`) it has been free for the settle time. A port that cannot
+    /// be inspected counts as free; opening it then fails if it is held. A
+    /// device that cannot be told to be there (the OS listing failed or does
+    /// not name it yet) is tried every `BLIND_EVERY`: the open decides.
+    pub fn due_reopen(&mut self, now: Instant) -> Option<PendingOpen> {
+        self.due_reopen_with(now, Box::new(serial::open_port))
+    }
+
+    pub(crate) fn due_reopen_with(&mut self, now: Instant, opener: Opener) -> Option<PendingOpen> {
+        let Link::Waiting { params, .. } = &self.link else {
+            return None;
+        };
+        let wait = self.recovery.wait.as_mut()?;
+        if wait.attempt.is_some() || now < wait.next_probe {
+            return None;
+        }
+        wait.next_probe = now + PROBE_EVERY;
+        match (self.recovery.probe)(&params.path) {
+            Readiness::NotReady => {
+                wait.free_since = None;
+                return None;
+            }
+            Readiness::Unsure if now < wait.next_blind => return None,
+            Readiness::Unsure => wait.next_blind = now + BLIND_EVERY,
+            Readiness::Ready => {}
+        }
+        let free_since = *wait.free_since.get_or_insert(now);
+        if now < wait.next_try || now.saturating_duration_since(free_since) < wait.settle {
+            return None;
+        }
+        wait.attempt = Some(now);
+        let params = params.clone();
+        Some(self.start_open(params, opener))
+    }
+
+    /// Apply the events `rx` has queued, up to `budget` bytes of data, and
+    /// report whether anything happened. A port thread that is gone without
+    /// having reported `PortLost` (it panicked) is treated as lost, so
+    /// auto-reconnect applies. `rx` must belong to the current connection.
+    pub fn poll_events(&mut self, rx: &mut EventRx, budget: usize) -> bool {
+        let mut taken = 0usize;
+        let mut any = false;
+        while taken < budget {
+            let Some(event) = rx.try_recv() else {
+                if matches!(self.link, Link::Open { .. }) && rx.is_closed() {
+                    let error = PortError::Io {
+                        message: "Port thread ended unexpectedly".into(),
+                    };
+                    self.apply_event(IoEvent::PortLost(error));
+                    any = true;
+                }
+                break;
+            };
+            if let IoEvent::Data(bytes) = &event {
+                taken += bytes.len();
+            }
+            any = true;
+            self.apply_event(event);
+        }
+        any
+    }
+
+    /// Send `bytes` slowly: `char_delay` after every byte and `line_delay`
+    /// after every line end (instead of `char_delay`; the last byte of the
+    /// transmit newline, so CR for CR and LF for LF and CRLF). Returns the
+    /// bytes queued. The bytes are sent as they are (no encoding, no echo)
+    /// and stay in order with everything typed meanwhile. `Input::Cancel`, a
+    /// disconnect or a lost port ends it; what was not sent is dropped. Both
+    /// delays zero is a plain write.
+    pub fn send_paced(
+        &mut self,
+        bytes: Vec<u8>,
+        char_delay: Duration,
+        line_delay: Duration,
+    ) -> Result<usize, SessionError> {
+        self.ensure_tx_free()?;
+        if !matches!(self.link, Link::Open { .. }) {
+            return Err(SessionError::NotOpen);
+        }
+        let queued = bytes.len();
+        if queued > serial::MAX_PENDING {
+            return Err(SessionError::TooLarge {
+                bytes: queued,
+                limit: serial::MAX_PENDING,
+            });
+        }
+        if queued == 0 {
+            return Ok(0);
+        }
+        if char_delay.is_zero() && line_delay.is_zero() {
+            return self.queue_bytes(bytes).map(|()| queued);
+        }
+        let eol = codec::transmit_newline(self.newline.transmit)
+            .last()
+            .copied()
+            .unwrap_or(b'\n');
+        let generation = self.generation.load(Ordering::Relaxed);
+        self.send_command(Command::Paced {
+            generation,
+            bytes,
+            char_delay,
+            line_delay,
+            eol,
+        })?;
+        self.note_queued(queued);
+        Ok(queued)
     }
 
     pub fn resize(&mut self, columns: usize, rows: usize) {
@@ -629,18 +878,75 @@ impl Session {
         self.screen.snapshot()
     }
 
+    /// Fill `out` with the viewport, reusing what it holds (no allocation at
+    /// a steady screen size). What a frame should call.
+    pub fn snapshot_into(&self, out: &mut ScreenSnapshot) {
+        self.screen.snapshot_into(out);
+    }
+
+    /// Size and scroll position of the viewport; cheaper than a snapshot.
+    pub fn viewport(&self) -> Viewport {
+        self.screen.viewport()
+    }
+
+    /// Search the scrollback and the screen (`re:` starts a regular
+    /// expression, anything else is literal text; case is ignored) and move
+    /// to the newest match. The error is for the status line.
+    pub fn search_start(&mut self, query: &str) -> Result<SearchStatus, String> {
+        self.screen.search_start(query)
+    }
+
+    /// Move to the next older (`older`) or newer match.
+    pub fn search_step(&mut self, older: bool) -> Option<SearchStatus> {
+        self.screen.search_step(older)
+    }
+
+    /// Drop the search and its highlights.
+    pub fn search_clear(&mut self) {
+        self.screen.search_clear();
+    }
+
+    pub fn search_status(&self) -> Option<SearchStatus> {
+        self.screen.search_status()
+    }
+
+    /// Output arrived since the matches were found.
+    pub fn search_stale(&self) -> bool {
+        self.screen.search_stale()
+    }
+
+    /// Search again over the grid as it is now.
+    pub fn search_refresh(&mut self) {
+        self.screen.search_refresh();
+    }
+
+    /// The terminal modes that decide what keys, mouse and focus send.
+    pub fn modes(&self) -> TermModes {
+        self.screen.modes()
+    }
+
+    /// The title, bell and clipboard events since the last call. The
+    /// frontend decides what to do with a clipboard store.
+    pub fn take_device_events(&mut self) -> DeviceEvents {
+        std::mem::take(&mut self.device)
+    }
+
     pub fn set_encoding(&mut self, encoding: SessionEncoding) {
-        let outcome = self.screen.set_encoding(encoding);
+        let mut outcome = self.screen.set_encoding(encoding);
+        self.device.absorb(&mut outcome);
         self.encoding = encoding;
         self.log.record_text(&outcome.text);
-        for note in outcome.notes {
-            self.note = Some(Message::error(note));
-        }
+        self.route_outcome(outcome.notes, outcome.replies, true);
     }
 
     pub fn set_newline(&mut self, newline: Newline) {
         self.screen.set_newline(newline);
         self.newline = newline;
+    }
+
+    /// Switch the theme: color queries answer with `palette` from now on.
+    pub fn set_palette(&mut self, palette: TerminalPalette) {
+        self.screen.set_palette(palette);
     }
 
     pub fn set_local_echo(&mut self, on: bool) {
@@ -665,6 +971,12 @@ impl Session {
             // Applied by `finish_connect` once the port is open.
             self.params = params.clone();
             self.link = Link::Opening { params };
+            Ok(())
+        } else if let Link::Waiting { reason, .. } = &self.link {
+            // The retry opens with the new settings.
+            let reason = reason.clone();
+            self.params = params.clone();
+            self.link = Link::Waiting { params, reason };
             Ok(())
         } else {
             self.params = params;
@@ -713,6 +1025,58 @@ impl Session {
     }
 
     fn send_text(&mut self, text: &str) -> Result<usize, SessionError> {
+        let (chunks, echo) = self.encode_text(text)?;
+        let queued = self.queue_chunks(chunks)?;
+        self.echo_sent(echo);
+        Ok(queued)
+    }
+
+    /// `paste` at the pace of `send_paced`: the same bytes, the same local
+    /// echo, but `char_delay` after every byte and `line_delay` after every
+    /// line end. Both delays zero is `paste`. Returns the bytes queued.
+    pub fn paste_paced(
+        &mut self,
+        text: &str,
+        char_delay: Duration,
+        line_delay: Duration,
+    ) -> Result<usize, SessionError> {
+        let (chunks, echo) = self.encode_text(text)?;
+        let queued = self.send_paced(chunks.concat(), char_delay, line_delay)?;
+        self.echo_sent(echo);
+        Ok(queued)
+    }
+
+    /// Send `text` in the session encoding exactly as written, for macros:
+    /// no newline translation and no bracketed-paste markers, so a CR stays a
+    /// CR. `newline` adds the transmit newline. Paced like `send_paced`
+    /// (both delays zero is a plain write), with local echo. Returns the
+    /// bytes queued.
+    pub fn send_literal(
+        &mut self,
+        text: &str,
+        newline: bool,
+        char_delay: Duration,
+        line_delay: Duration,
+    ) -> Result<usize, SessionError> {
+        let mut bytes =
+            codec::encode(self.encoding, text).map_err(|ch| SessionError::Unmappable { ch })?;
+        if newline {
+            bytes.extend_from_slice(codec::transmit_newline(self.newline.transmit));
+        }
+        let queued = self.send_paced(bytes, char_delay, line_delay)?;
+        if self.local_echo {
+            self.screen.echo_text(text);
+            if newline {
+                self.screen.echo_newline();
+            }
+        }
+        Ok(queued)
+    }
+
+    /// The bytes `text` becomes on the wire (session encoding, transmit
+    /// newline, bracketed-paste markers when the screen asked for them) and
+    /// what local echo shows for it.
+    fn encode_text(&self, text: &str) -> Result<(Vec<Vec<u8>>, Vec<Echo>), SessionError> {
         let mut chunks: Vec<Vec<u8>> = Vec::new();
         let mut echo: Vec<Echo> = Vec::new();
         if self.screen.bracketed_paste() {
@@ -738,16 +1102,19 @@ impl Session {
         if self.screen.bracketed_paste() {
             chunks.push(b"\x1b[201~".to_vec());
         }
-        let queued = self.queue_chunks(chunks)?;
-        if self.local_echo {
-            for item in echo {
-                match item {
-                    Echo::Text(text) => self.screen.echo_text(&text),
-                    Echo::Newline => self.screen.echo_newline(),
-                }
+        Ok((chunks, echo))
+    }
+
+    fn echo_sent(&mut self, echo: Vec<Echo>) {
+        if !self.local_echo {
+            return;
+        }
+        for item in echo {
+            match item {
+                Echo::Text(text) => self.screen.echo_text(&text),
+                Echo::Newline => self.screen.echo_newline(),
             }
         }
-        Ok(queued)
     }
 
     fn queue_encoded(&mut self, text: &str, bytes: &[u8]) -> Result<(), SessionError> {
@@ -765,8 +1132,16 @@ impl Session {
     }
 
     /// One `Input` is one command, so it is queued whole or not at all
-    /// (review N4).
+    /// (review N4). Refused while a transfer owns the line.
     fn queue_chunks(&mut self, chunks: Vec<Vec<u8>>) -> Result<usize, SessionError> {
+        self.ensure_tx_free()?;
+        self.write_chunks(chunks)
+    }
+
+    /// `queue_chunks` without the reservation check: what the owner of the
+    /// line (`send_reserved`) and everyone else once the line is free go
+    /// through.
+    fn write_chunks(&mut self, chunks: Vec<Vec<u8>>) -> Result<usize, SessionError> {
         if !matches!(self.link, Link::Open { .. }) {
             return Err(SessionError::NotOpen);
         }
@@ -780,35 +1155,56 @@ impl Session {
         let generation = self.generation.load(Ordering::Relaxed);
         let queued = bytes.len();
         self.send_command(Command::Write { generation, bytes })?;
+        self.note_queued(queued);
         Ok(queued)
     }
 
-    fn send_command(&mut self, command: Command) -> Result<(), SessionError> {
-        let Some(worker) = self.worker.as_ref() else {
-            return Err(SessionError::NotOpen);
-        };
-        worker
-            .commands
-            .try_send(command)
-            .map_err(|_| SessionError::Busy)
+    fn ensure_tx_free(&self) -> Result<(), SessionError> {
+        if self.tx_lease {
+            Err(SessionError::LineBusy)
+        } else {
+            Ok(())
+        }
     }
 
-    /// Drop the command sender. The thread sees the channel disconnect and
-    /// returns; nothing here waits (reviews R41, N8). `tick` joins it.
+    /// Count `bytes` as handed to the port thread. A total that the port
+    /// has already passed (a drop the thread did not report) starts over
+    /// from what it has written.
+    fn note_queued(&mut self, bytes: usize) {
+        self.tx_queued = self.tx_queued.max(self.tx_bytes()) + bytes as u64;
+    }
+
+    /// Drop everything the port thread has not written yet.
+    fn cancel_writes(&mut self) -> Result<(), SessionError> {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.tx_queued = self.tx_bytes();
+        self.send_command(Command::Cancel { generation })
+    }
+
+    fn send_command(&mut self, command: Command) -> Result<(), SessionError> {
+        let Some(worker) = self.worker.as_mut() else {
+            return Err(SessionError::NotOpen);
+        };
+        worker.send(command)
+    }
+
+    /// Ask the port thread to stop. Nothing here waits (reviews R41, N8):
+    /// the thread sees `Shutdown`, or the command channel disconnect, and
+    /// returns; `tick` joins it. Commands held back for it are dropped.
     fn stop_worker(&mut self) {
+        self.modem = None;
+        self.tx_queued = self.tx_bytes();
         let Some(worker) = self.worker.take() else {
             return;
         };
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = worker.commands.try_send(Command::Cancel { generation });
-        let _ = worker.commands.try_send(Command::Shutdown);
-        drop(worker.commands);
-        self.reaping.push((worker.join, Instant::now()));
+        self.reaping.push((worker.stop(generation), Instant::now()));
     }
 
     fn reset_stream(&mut self) {
         let outcome = self.screen.finish_stream();
         self.log.record_text(&outcome.text);
+        self.route_outcome(outcome.notes, outcome.replies, true);
     }
 }
 
@@ -840,1264 +1236,5 @@ fn push_chunks(chunks: &mut Vec<Vec<u8>>, bytes: Vec<u8>) {
     }
     for piece in bytes.chunks(4096) {
         chunks.push(piece.to_vec());
-    }
-}
-
-/// Bytes a key becomes on the wire. `app_cursor` selects SS3 arrows.
-/// Character and Enter keys are empty here; use [`key_to_bytes`] for those.
-pub fn encode_key(key: &KeyInput, app_cursor: bool) -> Result<Vec<u8>, SessionError> {
-    key_bytes(key, app_cursor)
-}
-
-/// Visual row 0 is the top of the viewport. Alacritty line 0 is the top of
-/// the live screen; lines increase downward, and history is negative once
-/// `display_offset` moves the viewport up.
-pub fn viewport_to_line(row: usize, rows: usize, display_offset: usize) -> i32 {
-    let row = if rows == 0 { 0 } else { row.min(rows - 1) };
-    row as i32 - display_offset as i32
-}
-
-pub fn line_to_viewport(line: i32, rows: usize, display_offset: usize) -> Option<usize> {
-    let rows = rows.max(1);
-    let visual = line + display_offset as i32;
-    if visual >= 0 && (visual as usize) < rows {
-        Some(visual as usize)
-    } else {
-        None
-    }
-}
-
-fn key_bytes(key: &KeyInput, app_cursor: bool) -> Result<Vec<u8>, SessionError> {
-    let bytes: &[u8] = match key {
-        KeyInput::Enter | KeyInput::Char(_) | KeyInput::Alt(_) => b"",
-        KeyInput::Backspace => &[0x08],
-        KeyInput::Tab => &[0x09],
-        KeyInput::Escape => &[0x1B],
-        KeyInput::Delete => b"\x1b[3~",
-        KeyInput::Home => b"\x1b[H",
-        KeyInput::End => b"\x1b[F",
-        KeyInput::Arrow(direction) => arrow_bytes(*direction, app_cursor),
-        KeyInput::Function(1) => b"\x1bOP",
-        KeyInput::Function(2) => b"\x1bOQ",
-        KeyInput::Function(3) => b"\x1bOR",
-        KeyInput::Function(4) => b"\x1bOS",
-        KeyInput::Function(5) => b"\x1b[15~",
-        KeyInput::Function(6) => b"\x1b[17~",
-        KeyInput::Function(7) => b"\x1b[18~",
-        KeyInput::Function(8) => b"\x1b[19~",
-        KeyInput::Function(9) => b"\x1b[20~",
-        KeyInput::Function(10) => b"\x1b[21~",
-        KeyInput::Function(11) => b"\x1b[23~",
-        KeyInput::Function(12) => b"\x1b[24~",
-        KeyInput::Function(_) => b"",
-        KeyInput::Ctrl(ch) => {
-            return ctrl_byte(*ch)
-                .map(|byte| vec![byte])
-                .ok_or(SessionError::NoControlCode { ch: *ch })
-        }
-    };
-    Ok(bytes.to_vec())
-}
-
-/// Ctrl plus a key, as a C0 byte. `None` for keys without a control code.
-pub(crate) fn ctrl_byte(ch: char) -> Option<u8> {
-    match ch.to_ascii_lowercase() {
-        other if other.is_ascii_lowercase() => Some((other as u8) - b'a' + 1),
-        '@' | ' ' | '2' => Some(0x00),
-        '[' | '3' => Some(0x1B),
-        '\\' | '4' => Some(0x1C),
-        ']' | '5' => Some(0x1D),
-        '^' | '6' => Some(0x1E),
-        '_' | '-' | '7' => Some(0x1F),
-        '?' | '8' => Some(0x7F),
-        _ => None,
-    }
-}
-
-fn arrow_bytes(direction: Direction, app_cursor: bool) -> &'static [u8] {
-    match (app_cursor, direction) {
-        (false, Direction::Up) => b"\x1b[A",
-        (false, Direction::Down) => b"\x1b[B",
-        (false, Direction::Right) => b"\x1b[C",
-        (false, Direction::Left) => b"\x1b[D",
-        (true, Direction::Up) => b"\x1bOA",
-        (true, Direction::Down) => b"\x1bOB",
-        (true, Direction::Right) => b"\x1bOC",
-        (true, Direction::Left) => b"\x1bOD",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::codec::{ReceiveNewline, TransmitNewline};
-    use crate::log::{LogEncoding, LogTarget, Rotate};
-    use crate::serial::{DataBits, Parity, StopBits};
-    use std::collections::VecDeque;
-    use std::io;
-    use std::sync::{Mutex, MutexGuard};
-    use std::thread;
-
-    struct SharedPort {
-        inner: Arc<Mutex<PortState>>,
-    }
-
-    impl Drop for SharedPort {
-        fn drop(&mut self) {
-            lock(&self.inner).closed = true;
-        }
-    }
-
-    struct PortState {
-        reads: VecDeque<io::Result<Vec<u8>>>,
-        written: Vec<u8>,
-        partial: Option<usize>,
-        allow_write: bool,
-        write_error: bool,
-        /// Total bytes the port still accepts; `None` is unlimited.
-        write_budget: Option<usize>,
-        applied: Vec<SerialParams>,
-        break_on: bool,
-        break_count: u32,
-        clear_count: u32,
-        opened_with: Option<SerialParams>,
-        fail_apply: bool,
-        closed: bool,
-        read_delay: Duration,
-    }
-
-    impl PortIo for SharedPort {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let delay = lock(&self.inner).read_delay;
-            if !delay.is_zero() {
-                thread::sleep(delay);
-            }
-            let mut state = lock(&self.inner);
-            match state.reads.pop_front() {
-                Some(Ok(bytes)) => {
-                    let count = bytes.len().min(buf.len());
-                    buf[..count].copy_from_slice(&bytes[..count]);
-                    Ok(count)
-                }
-                Some(Err(error)) => Err(error),
-                None => Err(io::Error::new(io::ErrorKind::TimedOut, "idle")),
-            }
-        }
-
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let mut state = lock(&self.inner);
-            if state.write_error {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "write failed"));
-            }
-            if !state.allow_write {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "write held"));
-            }
-            let mut count = state.partial.unwrap_or(buf.len()).min(buf.len());
-            if let Some(budget) = state.write_budget {
-                count = count.min(budget);
-                state.write_budget = Some(budget - count);
-            }
-            if count == 0 {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "write wait"));
-            }
-            state.written.extend_from_slice(&buf[..count]);
-            Ok(count)
-        }
-
-        fn apply(&mut self, params: &SerialParams) -> Result<(), PortError> {
-            let mut state = lock(&self.inner);
-            if state.fail_apply {
-                return Err(PortError::Io {
-                    message: "Port rejected the baud rate".into(),
-                });
-            }
-            state.applied.push(params.clone());
-            Ok(())
-        }
-
-        fn set_break(&mut self, on: bool) -> Result<(), PortError> {
-            let mut state = lock(&self.inner);
-            state.break_on = on;
-            if on {
-                state.break_count += 1;
-            } else {
-                state.clear_count += 1;
-            }
-            Ok(())
-        }
-    }
-
-    fn lock(inner: &Arc<Mutex<PortState>>) -> MutexGuard<'_, PortState> {
-        inner.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    type SharedOpen = Box<dyn FnOnce(&SerialParams) -> Result<Box<dyn PortIo>, PortError> + Send>;
-
-    fn open_shared(state: PortState) -> (Arc<Mutex<PortState>>, SharedOpen) {
-        let inner = Arc::new(Mutex::new(state));
-        let opened = Arc::clone(&inner);
-        let open = move |params: &SerialParams| {
-            opened.lock().unwrap().opened_with = Some(params.clone());
-            let port: Box<dyn PortIo> = Box::new(SharedPort {
-                inner: Arc::clone(&opened),
-            });
-            Ok(port)
-        };
-        (inner, Box::new(open))
-    }
-
-    #[test]
-    fn an_info_note_expires_but_warnings_and_errors_stay() {
-        let mut s = session();
-        s.set_message(Message::info("Theme: nord"));
-        assert!(s.note().is_some(), "fresh info is shown");
-        s.info_ttl = Duration::ZERO;
-        assert!(s.note().is_none(), "expired info is hidden at once");
-        s.tick();
-        assert!(s.note.is_none(), "tick drops the expired info");
-        for message in [Message::warn("careful"), Message::error("broken")] {
-            s.set_message(message.clone());
-            s.tick();
-            assert_eq!(s.note(), Some(&message));
-        }
-        s.info_ttl = INFO_NOTE_TTL;
-        s.set_message(Message::info("x"));
-        s.tick();
-        assert!(s.note().is_some());
-    }
-
-    fn session() -> Session {
-        Session::new(SessionConfig {
-            newline: Newline {
-                receive: ReceiveNewline::Cr,
-                transmit: TransmitNewline::Cr,
-            },
-            ..SessionConfig::default()
-        })
-    }
-
-    #[test]
-    fn hello_is_visible_without_a_port() {
-        let mut session = session();
-        session.apply_rx(b"hello\r\n");
-        let row = visible(&session);
-        assert_eq!(row, "hello");
-    }
-
-    #[test]
-    fn timeout_is_not_disconnect_and_other_errors_are() {
-        let (state, open) = open_shared(PortState {
-            reads: VecDeque::from([
-                Err(io::Error::new(io::ErrorKind::TimedOut, "quiet")),
-                Ok(b"hi".to_vec()),
-            ]),
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session
-            .connect_with(
-                SerialParams {
-                    path: "COM3".into(),
-                    ..SerialParams::default()
-                },
-                open,
-            )
-            .unwrap();
-        let event = wait_data(&mut rx);
-        assert!(matches!(event, Some(IoEvent::Data(bytes)) if bytes == b"hi"));
-        session.apply_rx(b"hi");
-        assert!(matches!(session.link(), Link::Open { .. }));
-        let _ = state;
-        session.disconnect();
-        assert!(matches!(session.link(), Link::Disconnected));
-        session.disconnect();
-        assert!(matches!(session.link(), Link::Disconnected));
-    }
-
-    #[test]
-    fn read_error_is_reported_as_port_lost() {
-        let (_state, open) = open_shared(PortState {
-            reads: VecDeque::from([Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone"))]),
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let event = wait_event(&mut rx);
-        match event {
-            Some(IoEvent::PortLost(error)) => session.note_port_lost(error),
-            other => panic!("unexpected {other:?}"),
-        }
-        assert!(matches!(session.link(), Link::Lost { .. }));
-        // Lost is not Open, so a new connect is attempted. The opener fails
-        // here without touching a real device.
-        let error = match session.connect_with(SerialParams::default(), |_: &SerialParams| {
-            Err(PortError::Io {
-                message: "Port not found".into(),
-            })
-        }) {
-            Err(error) => error,
-            Ok(_) => panic!("the failing opener must fail"),
-        };
-        assert!(matches!(error, OpenError::Port(_)));
-        assert!(matches!(session.link(), Link::Disconnected));
-        assert!(
-            session
-                .note()
-                .is_some_and(|note| note.text.contains("Port not found")),
-            "{:?}",
-            session.note()
-        );
-    }
-
-    #[test]
-    fn connect_while_open_is_already_open() {
-        let (_state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let (_state, open) = open_shared(empty_state());
-        let error = match session.connect_with(SerialParams::default(), open) {
-            Err(error) => error,
-            Ok(_) => panic!("expected AlreadyOpen"),
-        };
-        assert_eq!(error, OpenError::AlreadyOpen);
-    }
-
-    #[test]
-    fn seven_even_one_is_recorded_and_partial_writes_resume() {
-        let (state, open) = open_shared(PortState {
-            partial: Some(1),
-            ..empty_state()
-        });
-        let mut session = session();
-        let params = SerialParams {
-            path: "COM4".into(),
-            data_bits: DataBits::Seven,
-            parity: Parity::Even,
-            stop_bits: StopBits::One,
-            ..SerialParams::default()
-        };
-        let _rx = session.connect_with(params.clone(), open).unwrap();
-        let opened = lock(&state).opened_with.clone().unwrap();
-        assert_eq!(opened.data_bits, DataBits::Seven);
-        assert_eq!(opened.parity, Parity::Even);
-        assert_eq!(opened.stop_bits, StopBits::One);
-        assert_eq!(opened.read_timeout, Duration::from_millis(20));
-        session.apply_input(Input::Bytes(vec![1, 2, 3])).unwrap();
-        let written = wait_written(&state, 3);
-        assert_eq!(written, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn commands_run_after_a_successful_read() {
-        let (state, open) = open_shared(PortState {
-            reads: VecDeque::from([Ok(b"x".to_vec())]),
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let _ = wait_data(&mut rx);
-        let next = SerialParams {
-            baud_rate: 9600,
-            ..session.params().clone()
-        };
-        session.set_serial_params(next).unwrap();
-        let applied = wait_applied(&state);
-        assert_eq!(applied.baud_rate, 9600);
-    }
-
-    #[test]
-    fn break_clears_without_a_sleep_inside_the_port() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        session
-            .apply_input(Input::Break {
-                hold: Duration::from_millis(30),
-            })
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            let guard = lock(&state);
-            if guard.break_count >= 1 && guard.clear_count >= 1 {
-                assert!(!guard.break_on);
-                return;
-            }
-            drop(guard);
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!("break was not cleared");
-    }
-
-    #[test]
-    fn keys_match_the_table() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let keys = [
-            KeyInput::Ctrl('c'),
-            KeyInput::Ctrl('D'),
-            KeyInput::Ctrl('z'),
-            KeyInput::Ctrl('['),
-            KeyInput::Ctrl('@'),
-            KeyInput::Backspace,
-            KeyInput::Delete,
-            KeyInput::Home,
-            KeyInput::End,
-            KeyInput::Function(1),
-            KeyInput::Arrow(Direction::Up),
-            KeyInput::Arrow(Direction::Left),
-        ];
-        for key in keys {
-            session.apply_input(Input::Key(key)).unwrap();
-        }
-        let expected: Vec<u8> = [
-            &[0x03u8][..],
-            &[0x04],
-            &[0x1A],
-            &[0x1B],
-            &[0x00],
-            &[0x08],
-            b"\x1b[3~",
-            b"\x1b[H",
-            b"\x1b[F",
-            b"\x1bOP",
-            b"\x1b[A",
-            b"\x1b[D",
-        ]
-        .concat();
-        let written = wait_written(&state, expected.len());
-        assert_eq!(written, expected);
-    }
-
-    #[test]
-    fn app_cursor_mode_sends_ss3_arrows() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        session.apply_rx(b"\x1b[?1h");
-        session
-            .apply_input(Input::Key(KeyInput::Arrow(Direction::Up)))
-            .unwrap();
-        session
-            .apply_input(Input::Key(KeyInput::Arrow(Direction::Right)))
-            .unwrap();
-        assert_eq!(wait_written(&state, 6), b"\x1bOA\x1bOC");
-    }
-
-    #[test]
-    fn ctrl_without_a_control_code_is_an_error() {
-        let (_state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let error = session
-            .apply_input(Input::Key(KeyInput::Ctrl('é')))
-            .unwrap_err();
-        assert_eq!(error, SessionError::NoControlCode { ch: 'é' });
-    }
-
-    #[test]
-    fn a_full_data_channel_keeps_every_byte_and_port_lost() {
-        // 200 chunks then a broken pipe. The channel is shallower than that,
-        // so the worker blocks instead of dropping. PortLost still arrives
-        // (review N2, design v7 §7.5).
-        let mut reads: VecDeque<io::Result<Vec<u8>>> =
-            (0..200).map(|_| Ok(vec![b'x'; 100])).collect();
-        reads.push_back(Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone")));
-        let (_state, open) = open_shared(PortState {
-            reads,
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let mut lost = false;
-        let mut data = 0u64;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !(lost && data == 200 * 100) {
-            match rx.try_recv() {
-                Some(IoEvent::PortLost(_)) => lost = true,
-                Some(IoEvent::Dropped { .. }) => panic!("receive path dropped bytes"),
-                Some(IoEvent::Data(bytes)) => data += bytes.len() as u64,
-                Some(_) => {}
-                None => thread::sleep(Duration::from_millis(1)),
-            }
-        }
-        assert!(lost, "PortLost was swallowed");
-        assert_eq!(data, 200 * 100);
-    }
-
-    #[test]
-    fn a_megabyte_burst_is_not_dropped() {
-        const TOTAL: usize = 1024 * 1024;
-        let mut reads = VecDeque::new();
-        let mut next = 0u8;
-        let mut remaining = TOTAL;
-        while remaining > 0 {
-            let count = remaining.min(100);
-            let mut chunk = Vec::with_capacity(count);
-            for _ in 0..count {
-                chunk.push(next);
-                next = next.wrapping_add(1);
-            }
-            reads.push_back(Ok(chunk));
-            remaining -= count;
-        }
-        let (_state, open) = open_shared(PortState {
-            reads,
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let mut got = Vec::with_capacity(TOTAL);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while got.len() < TOTAL && Instant::now() < deadline {
-            match rx.try_recv() {
-                Some(IoEvent::Data(bytes)) => got.extend(bytes),
-                Some(IoEvent::Dropped { .. }) => panic!("receive path dropped bytes"),
-                Some(other) => panic!("unexpected {other:?}"),
-                None => thread::sleep(Duration::from_millis(1)),
-            }
-        }
-        assert_eq!(got.len(), TOTAL, "short by {}", TOTAL - got.len());
-        let mut expect = 0u8;
-        for (index, byte) in got.iter().enumerate() {
-            assert_eq!(*byte, expect, "mismatch at {index}");
-            expect = expect.wrapping_add(1);
-        }
-    }
-
-    #[test]
-    fn enter_snaps_a_scrolled_back_view_to_the_bottom_but_letters_do_not() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = Session::new(SessionConfig {
-            screen: ScreenConfig {
-                columns: 20,
-                rows: 4,
-                scrollback: 100,
-            },
-            newline: Newline {
-                receive: ReceiveNewline::Cr,
-                transmit: TransmitNewline::Cr,
-            },
-            ..SessionConfig::default()
-        });
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        for index in 0..12 {
-            session.apply_rx(format!("L{index:02}\r\n").as_bytes());
-        }
-        session.scroll_lines(5);
-        let offset = session.screen_content().display_offset;
-        assert!(offset > 0);
-        session
-            .apply_input(Input::Key(KeyInput::Char('a')))
-            .unwrap();
-        assert_eq!(session.screen_content().display_offset, offset);
-        session.apply_input(Input::Key(KeyInput::Enter)).unwrap();
-        assert_eq!(session.screen_content().display_offset, 0);
-        assert_eq!(wait_written(&state, 2), b"a\r");
-    }
-
-    #[test]
-    fn scrollback_shows_earlier_lines() {
-        let mut session = Session::new(SessionConfig {
-            screen: ScreenConfig {
-                columns: 20,
-                rows: 4,
-                scrollback: 100,
-            },
-            newline: Newline {
-                receive: ReceiveNewline::Cr,
-                transmit: TransmitNewline::Cr,
-            },
-            ..SessionConfig::default()
-        });
-        for index in 0..12 {
-            session.apply_rx(format!("L{index:02}\r\n").as_bytes());
-        }
-        let before = visible_rows(&session);
-        assert!(before.iter().any(|row| row.contains("L11")), "{before:?}");
-        assert!(!before.iter().any(|row| row.contains("L00")), "{before:?}");
-        session.scroll_lines(50);
-        let snap = session.screen_content();
-        assert!(snap.display_offset > 0, "offset {}", snap.display_offset);
-        let after = rows_of(&snap);
-        assert!(after.iter().any(|row| row.contains("L00")), "{after:?}");
-    }
-
-    #[test]
-    fn top_row_selection_matches_viewport_lines() {
-        let mut session = Session::new(SessionConfig {
-            screen: ScreenConfig {
-                columns: 20,
-                rows: 4,
-                scrollback: 100,
-            },
-            newline: Newline {
-                receive: ReceiveNewline::Cr,
-                transmit: TransmitNewline::Cr,
-            },
-            ..SessionConfig::default()
-        });
-        session.apply_rx(b"hello\r\n");
-        for _ in 0..8 {
-            session.apply_rx(b"xxxx\r\n");
-        }
-        session.scroll_lines(50);
-        let snap = session.screen_content();
-        assert!(snap.display_offset > 0, "offset {}", snap.display_offset);
-        let line = viewport_to_line(0, snap.rows, snap.display_offset);
-        assert_eq!(line, -(snap.display_offset as i32));
-        session.select_start(line, 0);
-        session.select_update(line, 19);
-        let selected = session.selected_text().unwrap_or_default();
-        let top = rows_of(&snap).into_iter().next().unwrap_or_default();
-        assert!(
-            selected.contains(top.trim()),
-            "selected {selected:?} top {top:?} line {line}"
-        );
-        assert_eq!(
-            line_to_viewport(line, snap.rows, snap.display_offset),
-            Some(0)
-        );
-        let bottom = viewport_to_line(snap.rows - 1, snap.rows, snap.display_offset);
-        assert_eq!(
-            line_to_viewport(bottom, snap.rows, snap.display_offset),
-            Some(snap.rows - 1)
-        );
-    }
-
-    #[test]
-    fn counters_follow_rx_and_tx() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        session.apply_rx(b"abc");
-        assert_eq!(session.rx_bytes(), 3);
-        session.apply_input(Input::Bytes(vec![1, 2, 3, 4])).unwrap();
-        let written = wait_written(&state, 4);
-        assert_eq!(written, vec![1, 2, 3, 4]);
-        wait_until(|| session.tx_bytes() == 4);
-    }
-
-    #[test]
-    fn read_error_releases_the_port_without_shutdown() {
-        let (state, open) = open_shared(PortState {
-            reads: VecDeque::from([Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone"))]),
-            ..empty_state()
-        });
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        // No disconnect: the thread closes the handle by itself (review N3).
-        wait_until(|| lock(&state).closed);
-    }
-
-    #[test]
-    fn eof_is_port_lost() {
-        let (_state, open) = open_shared(PortState {
-            reads: VecDeque::from([Ok(Vec::new())]),
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session.connect_with(SerialParams::default(), open).unwrap();
-        match wait_event(&mut rx) {
-            Some(IoEvent::PortLost(error)) => session.apply_event(IoEvent::PortLost(error)),
-            other => panic!("unexpected {other:?}"),
-        }
-        assert!(matches!(session.link(), Link::Lost { .. }));
-    }
-
-    #[test]
-    fn a_large_paste_is_sent_whole() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        // 300 KiB used to overflow the 32-deep command channel (review N4).
-        let text = "a".repeat(300 * 1024);
-        session.apply_input(Input::Text(text)).unwrap();
-        let written = wait_written(&state, 300 * 1024);
-        assert_eq!(written.len(), 300 * 1024);
-    }
-
-    #[test]
-    fn a_paste_reports_the_bytes_queued_in_the_session_encoding() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = Session::new(SessionConfig {
-            encoding: SessionEncoding::ShiftJis,
-            newline: Newline {
-                receive: ReceiveNewline::Cr,
-                transmit: TransmitNewline::Cr,
-            },
-            ..SessionConfig::default()
-        });
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        // Shift_JIS takes two bytes per kana and the transmit newline is one CR.
-        let text = "ab
-cd\u{3042}";
-        let queued = session.paste(text).unwrap();
-        assert_eq!(queued, 2 + 1 + 2 + 2);
-        assert_eq!(wait_written(&state, queued).len(), queued);
-        assert!(session.paste("").unwrap() == 0);
-    }
-
-    #[test]
-    fn a_paste_over_the_limit_sends_nothing() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let text = "a".repeat(serial::MAX_PENDING + 1);
-        let error = session.apply_input(Input::Text(text)).unwrap_err();
-        assert!(matches!(error, SessionError::TooLarge { .. }));
-        thread::sleep(Duration::from_millis(30));
-        assert!(lock(&state).written.is_empty());
-    }
-
-    #[test]
-    fn disconnect_does_not_wait_for_a_slow_read() {
-        let (state, open) = open_shared(PortState {
-            read_delay: Duration::from_millis(300),
-            ..empty_state()
-        });
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        thread::sleep(Duration::from_millis(20));
-        let started = Instant::now();
-        session.disconnect();
-        assert!(started.elapsed() < Duration::from_millis(100));
-        assert!(matches!(session.link(), Link::Disconnected));
-        wait_until(|| {
-            session.tick();
-            lock(&state).closed
-        });
-    }
-
-    #[test]
-    fn open_is_split_and_a_disconnect_cancels_it() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let pending = session
-            .begin_connect_with(
-                SerialParams {
-                    path: "COM9".into(),
-                    ..SerialParams::default()
-                },
-                Box::new(open),
-            )
-            .unwrap();
-        assert!(matches!(session.link(), Link::Opening { .. }));
-        let opened = thread::spawn(move || pending.open()).join().unwrap();
-        session.disconnect();
-        assert_eq!(
-            session.finish_connect(opened).err(),
-            Some(OpenError::Cancelled)
-        );
-        assert!(matches!(session.link(), Link::Disconnected));
-        // The port opened in the background is closed again.
-        wait_until(|| lock(&state).closed);
-    }
-
-    #[test]
-    fn refused_parameters_are_reverted() {
-        let (_state, open) = open_shared(PortState {
-            fail_apply: true,
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session
-            .connect_with(
-                SerialParams {
-                    baud_rate: 115_200,
-                    ..SerialParams::default()
-                },
-                open,
-            )
-            .unwrap();
-        let next = SerialParams {
-            baud_rate: 12_345,
-            ..session.params().clone()
-        };
-        session.set_serial_params(next).unwrap();
-        assert_eq!(session.params().baud_rate, 12_345);
-        match wait_event(&mut rx) {
-            Some(event @ IoEvent::ApplyFailed(_)) => session.apply_event(event),
-            other => panic!("unexpected {other:?}"),
-        }
-        assert_eq!(session.params().baud_rate, 115_200);
-        assert!(
-            session
-                .note()
-                .is_some_and(|note| note.text.contains("Settings reverted")),
-            "{:?}",
-            session.note()
-        );
-    }
-
-    #[test]
-    fn disconnect_finishes_the_receive_stream() {
-        let mut session = Session::new(SessionConfig {
-            encoding: SessionEncoding::ShiftJis,
-            newline: Newline {
-                receive: ReceiveNewline::Cr,
-                transmit: TransmitNewline::Cr,
-            },
-            ..SessionConfig::default()
-        });
-        // A half escape sequence and a lone Shift_JIS lead byte.
-        session.apply_rx(b"A\x1b[");
-        session.disconnect();
-        session.apply_rx(b"31mB\x82");
-        session.disconnect();
-        session.apply_rx(b"C");
-        let row = visible(&session);
-        // The parser forgot `ESC [`, so `31m` is printed; the lead became
-        // U+FFFD instead of joining `C` (reviews N11, N15).
-        assert_eq!(row, "A31mB\u{FFFD}C");
-    }
-
-    #[test]
-    fn cancel_drops_bytes_not_yet_written() {
-        let (state, open) = open_shared(PortState {
-            partial: Some(1),
-            allow_write: false,
-            reads: VecDeque::from([Err(io::Error::new(io::ErrorKind::TimedOut, "hold"))]),
-            ..empty_state()
-        });
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        session.apply_input(Input::Bytes(vec![9, 9, 9, 9])).unwrap();
-        thread::sleep(Duration::from_millis(30));
-        session.apply_input(Input::Cancel).unwrap();
-        thread::sleep(Duration::from_millis(30));
-        lock(&state).allow_write = true;
-        thread::sleep(Duration::from_millis(40));
-        let written = lock(&state).written.clone();
-        assert!(written.is_empty(), "{written:?}");
-    }
-
-    #[test]
-    fn text_log_follows_handler_order_and_pause_discards() {
-        let dir = std::env::temp_dir().join(format!("rs-term-session-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("text.log");
-        let mut session = session();
-        session
-            .log(LogCommand::Start(LogTarget::Text {
-                path: path.clone(),
-                append: false,
-                rotate: Rotate {
-                    max_bytes: 64 * 1024,
-                    keep: 2,
-                },
-                encoding: LogEncoding::Utf8,
-                plain: true,
-                bom: false,
-                timestamp: None,
-            }))
-            .unwrap();
-        session.apply_rx(b"foo\rbar\x1b[31mZ");
-        session.log(LogCommand::Stop).unwrap();
-        session.apply_rx(b"NO");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("foo\rbar"), "{text}");
-        assert!(!text.contains("NO"), "{text}");
-        assert!(!text.contains('\u{1b}'), "{text}");
-        assert!(text.contains('Z'), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn text_log_maps_line_drawing_like_the_screen() {
-        // One parser feeds both, so `ESC ( 0` changes the log too (R19).
-        let dir = std::env::temp_dir().join(format!("rs-term-dec-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("dec.log");
-        let mut session = session();
-        session
-            .log(LogCommand::Start(LogTarget::Text {
-                path: path.clone(),
-                append: false,
-                rotate: Rotate {
-                    max_bytes: 64 * 1024,
-                    keep: 2,
-                },
-                encoding: LogEncoding::Utf8,
-                plain: false,
-                bom: false,
-                timestamp: None,
-            }))
-            .unwrap();
-        session.apply_rx(b"\x1b(0lqk\x1b(Bq");
-        assert_eq!(visible(&session), "┌─┐q");
-        session.log(LogCommand::Stop).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "┌─┐q");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn empty_state() -> PortState {
-        PortState {
-            reads: VecDeque::new(),
-            written: Vec::new(),
-            partial: None,
-            allow_write: true,
-            write_error: false,
-            write_budget: None,
-            applied: Vec::new(),
-            break_on: false,
-            break_count: 0,
-            clear_count: 0,
-            opened_with: None,
-            fail_apply: false,
-            closed: false,
-            read_delay: Duration::ZERO,
-        }
-    }
-
-    fn visible(session: &Session) -> String {
-        rows_of(&session.screen_content())
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-    }
-
-    fn visible_rows(session: &Session) -> Vec<String> {
-        rows_of(&session.screen_content())
-    }
-
-    fn rows_of(snap: &crate::screen::ScreenSnapshot) -> Vec<String> {
-        let mut rows = vec![String::new(); snap.rows];
-        for (index, cell) in snap.cells.iter().enumerate() {
-            let row = index / snap.columns.max(1);
-            if row >= rows.len() || cell.width == 0 {
-                continue;
-            }
-            rows[row].push_str(&cell.text);
-        }
-        rows.into_iter()
-            .map(|row| row.trim_end().to_string())
-            .collect()
-    }
-
-    fn wait_data(rx: &mut EventRx) -> Option<IoEvent> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            match rx.try_recv() {
-                Some(event @ IoEvent::Data(_)) => return Some(event),
-                Some(IoEvent::Dropped { .. }) => {}
-                Some(other) => return Some(other),
-                None if rx.is_closed() => return None,
-                None => thread::sleep(Duration::from_millis(5)),
-            }
-        }
-        None
-    }
-
-    fn wait_event(rx: &mut EventRx) -> Option<IoEvent> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            match rx.try_recv() {
-                Some(event) => return Some(event),
-                None if rx.is_closed() => return None,
-                None => thread::sleep(Duration::from_millis(5)),
-            }
-        }
-        None
-    }
-
-    fn wait_until(mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if done() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!("condition not reached in 3 s");
-    }
-
-    fn wait_written(state: &Arc<Mutex<PortState>>, min: usize) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            let written = lock(state).written.clone();
-            if written.len() >= min {
-                return written;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        lock(state).written.clone()
-    }
-
-    fn wait_applied(state: &Arc<Mutex<PortState>>) -> SerialParams {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if let Some(params) = lock(state).applied.last().cloned() {
-                return params;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!("apply was not called");
-    }
-
-    #[test]
-    fn close_releases_the_port_without_tick() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        assert!(!lock(&state).closed);
-        session.close();
-        // No tick, no waiting here: close itself joined the thread.
-        assert!(lock(&state).closed, "the port was not dropped by close");
-        assert!(session.reaping.is_empty());
-    }
-
-    #[test]
-    fn drop_releases_the_port_without_tick() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        drop(session);
-        assert!(lock(&state).closed, "the port was not dropped by Drop");
-    }
-
-    #[test]
-    fn disconnect_stays_non_blocking_and_tick_reaps() {
-        let (state, open) = open_shared(PortState {
-            read_delay: Duration::from_millis(300),
-            ..empty_state()
-        });
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let started = Instant::now();
-        session.disconnect();
-        assert!(started.elapsed() < Duration::from_millis(200));
-        assert_eq!(session.reaping.len(), 1);
-        wait_until(|| {
-            session.tick();
-            session.reaping.is_empty()
-        });
-        assert!(lock(&state).closed);
-    }
-
-    #[test]
-    fn close_gives_up_on_a_stuck_thread() {
-        let (release, hold) = std::sync::mpsc::channel::<()>();
-        let stuck = thread::spawn(move || {
-            let _ = hold.recv();
-        });
-        let done = thread::spawn(|| {});
-        let started = Instant::now();
-        let given_up = join_bounded(vec![done, stuck], Duration::from_millis(100));
-        assert_eq!(given_up, 1);
-        assert!(started.elapsed() < Duration::from_secs(1));
-        let _ = release.send(());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn close_frees_a_pty_slave_that_was_opened_exclusively() {
-        use std::os::fd::{FromRawFd, OwnedFd};
-
-        // The master stays open, so TTY_EXCLUSIVE set on the slave survives
-        // until the slave is closed by `serialport` (TIOCNXCL on drop).
-        let mut master = 0;
-        let mut slave = 0;
-        let mut name = [0 as libc::c_char; 128];
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                name.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        };
-        assert_eq!(rc, 0, "openpty");
-        let _master = unsafe { OwnedFd::from_raw_fd(master) };
-        drop(unsafe { OwnedFd::from_raw_fd(slave) });
-        let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        let params = SerialParams {
-            path: path.clone(),
-            ..SerialParams::default()
-        };
-
-        let mut session = session();
-        let _rx = session
-            .connect_with(params.clone(), serial::open_port)
-            .expect("first open");
-        let second = serial::open_port(&params);
-        assert!(second.is_err(), "a second open must be refused");
-        drop(second);
-
-        session.close();
-        let again = serial::open_port(&params);
-        assert!(again.is_ok(), "the slave stayed busy after close");
-    }
-
-    /// Apply events until `done` holds or two seconds pass.
-    fn pump_events(session: &mut Session, rx: &mut EventRx, done: impl Fn(&Session) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && !done(session) {
-            match rx.try_recv() {
-                Some(event) => session.apply_event(event),
-                None => thread::sleep(Duration::from_millis(5)),
-            }
-        }
-    }
-
-    #[test]
-    fn tx_does_not_count_bytes_a_write_error_discarded() {
-        let (state, open) = open_shared(PortState {
-            write_error: true,
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session.connect_with(SerialParams::default(), open).unwrap();
-        session
-            .apply_input(Input::Bytes(b"abcde".to_vec()))
-            .unwrap();
-        pump_events(&mut session, &mut rx, |s| s.note().is_some());
-        assert!(session.note().is_some());
-        assert_eq!(session.tx_bytes(), 0);
-        assert!(lock(&state).written.is_empty());
-    }
-
-    #[test]
-    fn tx_does_not_count_bytes_a_cancel_discarded() {
-        let (state, open) = open_shared(PortState {
-            allow_write: false,
-            ..empty_state()
-        });
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        session.apply_input(Input::Bytes(b"abc".to_vec())).unwrap();
-        session.apply_input(Input::Bytes(b"de".to_vec())).unwrap();
-        session.apply_input(Input::Cancel).unwrap();
-        thread::sleep(Duration::from_millis(100));
-        lock(&state).allow_write = true;
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(session.tx_bytes(), 0);
-        assert!(lock(&state).written.is_empty());
-    }
-
-    #[test]
-    fn tx_does_not_count_bytes_the_pending_limit_refused() {
-        let (state, open) = open_shared(PortState {
-            allow_write: false,
-            ..empty_state()
-        });
-        let mut session = session();
-        let mut rx = session.connect_with(SerialParams::default(), open).unwrap();
-        let big = serial::MAX_PENDING / 2 + 1;
-        session.apply_input(Input::Bytes(vec![b'a'; big])).unwrap();
-        session.apply_input(Input::Bytes(vec![b'b'; big])).unwrap();
-        pump_events(&mut session, &mut rx, |s| s.note().is_some());
-        assert!(session.note().is_some(), "the second input is refused");
-        lock(&state).allow_write = true;
-        wait_until(|| lock(&state).written.len() == big);
-        wait_until(|| session.tx_bytes() == big as u64);
-    }
-
-    #[test]
-    fn tx_counts_bytes_the_port_accepted() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-        session.apply_input(Input::Bytes(b"abc".to_vec())).unwrap();
-        wait_until(|| lock(&state).written == b"abc");
-        wait_until(|| session.tx_bytes() == 3);
-    }
-
-    /// A large send that the port drains slowly, then a disconnect or a
-    /// reconnect: TX is what the port accepted, not what was queued.
-    #[test]
-    fn tx_after_a_disconnect_mid_send_is_what_the_port_accepted() {
-        for reconnect in [false, true] {
-            let (state, open) = open_shared(PortState {
-                write_budget: Some(4110),
-                ..empty_state()
-            });
-            let mut session = session();
-            let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-            session
-                .apply_input(Input::Bytes(vec![b'x'; 1_048_586]))
-                .unwrap();
-            wait_until(|| lock(&state).written.len() == 4110);
-            session.disconnect();
-            if reconnect {
-                let (_second, open) = open_shared(empty_state());
-                let _rx = session.connect_with(SerialParams::default(), open).unwrap();
-            }
-            session.close();
-            assert_eq!(lock(&state).written.len(), 4110);
-            assert_eq!(session.tx_bytes(), 4110, "reconnect: {reconnect}");
-        }
-    }
-
-    fn begin_opening(session: &mut Session, open: SharedOpen) -> PendingOpen {
-        session
-            .begin_connect_with(
-                SerialParams {
-                    path: "COM9".into(),
-                    baud_rate: 115_200,
-                    ..SerialParams::default()
-                },
-                open,
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn a_baud_change_while_opening_is_applied_when_the_open_finishes() {
-        let (state, open) = open_shared(empty_state());
-        let mut session = session();
-        let pending = begin_opening(&mut session, open);
-        let next = SerialParams {
-            baud_rate: 9_600,
-            ..session.params().clone()
-        };
-        session.set_serial_params(next).unwrap();
-        assert_eq!(session.params().baud_rate, 9_600);
-        assert!(matches!(session.link(), Link::Opening { params } if params.baud_rate == 9_600));
-        let opened = pending.open();
-        let _rx = session.finish_connect(opened).unwrap();
-        assert_eq!(session.params().baud_rate, 9_600);
-        assert!(matches!(session.link(), Link::Open { params } if params.baud_rate == 9_600));
-        wait_until(|| lock(&state).applied.last().map(|p| p.baud_rate) == Some(9_600));
-    }
-
-    #[test]
-    fn a_refused_baud_from_the_opening_period_is_reverted() {
-        let (_state, open) = open_shared(PortState {
-            fail_apply: true,
-            ..empty_state()
-        });
-        let mut session = session();
-        let pending = begin_opening(&mut session, open);
-        let next = SerialParams {
-            baud_rate: 9_600,
-            ..session.params().clone()
-        };
-        session.set_serial_params(next).unwrap();
-        let opened = pending.open();
-        let mut rx = session.finish_connect(opened).unwrap();
-        match wait_event(&mut rx) {
-            Some(event @ IoEvent::ApplyFailed(_)) => session.apply_event(event),
-            other => panic!("unexpected {other:?}"),
-        }
-        assert_eq!(session.params().baud_rate, 115_200);
-    }
-
-    #[test]
-    fn a_path_change_while_opening_is_still_refused() {
-        let (_state, open) = open_shared(empty_state());
-        let mut session = session();
-        let _pending = begin_opening(&mut session, open);
-        let other = SerialParams {
-            path: "COM10".into(),
-            ..session.params().clone()
-        };
-        assert!(session.set_serial_params(other).is_err());
-        assert_eq!(session.params().path, "COM9");
     }
 }

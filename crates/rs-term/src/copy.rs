@@ -1,15 +1,32 @@
 //! OSC 52, plus the OS clipboard when it can be opened.
 
-use std::io::{self, Write};
+use std::io::Write;
 
-pub fn copy_text(text: &str) -> io::Result<()> {
-    let mut out = io::stdout();
-    write!(out, "{}", osc52(text))?;
-    out.flush()?;
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-        let _ = clipboard.set_text(text.to_string());
+/// Sets the OS clipboard. A plain function so tests can swap it.
+pub type SetClipboard = fn(&str) -> Result<(), String>;
+
+pub fn set_os_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|error| error.to_string())
+}
+
+/// Copies `text` through OSC 52 written to `out` and through `set_clipboard`.
+/// Either one working counts as copied; the error says why both failed.
+pub fn copy_with(
+    out: &mut dyn Write,
+    text: &str,
+    set_clipboard: SetClipboard,
+) -> Result<(), String> {
+    let osc = write!(out, "{}", osc52(text)).and_then(|()| out.flush());
+    let clipboard = set_clipboard(text);
+    match (osc, clipboard) {
+        (Err(osc), Err(clipboard)) => Err(format!(
+            "OSC 52 write failed (OS: {osc}); clipboard: {clipboard}"
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 pub fn clipboard_text() -> Option<String> {
@@ -63,5 +80,46 @@ mod tests {
     fn osc52_carries_standard_base64() {
         let seq = osc52("hi");
         assert_eq!(seq, "\u{1b}]52;c;aGk=\u{7}");
+    }
+
+    struct BrokenOut;
+
+    impl Write for BrokenOut {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("closed"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn clipboard_ok(_: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn clipboard_err(_: &str) -> Result<(), String> {
+        Err("no display".into())
+    }
+
+    #[test]
+    fn osc52_alone_counts_as_copied() {
+        let mut out = Vec::new();
+        assert_eq!(copy_with(&mut out, "hi", clipboard_err), Ok(()));
+        assert_eq!(out, osc52("hi").into_bytes());
+    }
+
+    #[test]
+    fn the_os_clipboard_alone_counts_as_copied() {
+        assert_eq!(copy_with(&mut BrokenOut, "hi", clipboard_ok), Ok(()));
+    }
+
+    #[test]
+    fn copying_fails_only_when_both_ways_fail() {
+        let error = copy_with(&mut BrokenOut, "hi", clipboard_err).unwrap_err();
+        assert!(
+            error.contains("closed") && error.contains("no display"),
+            "{error}"
+        );
     }
 }

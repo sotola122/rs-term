@@ -5,73 +5,42 @@
 //! call to `Term` and, in the same call, records the characters and newlines
 //! for the text log (§5.10, review R19). CSI and OSC do not call `input`.
 
+mod color;
+mod modes;
+mod reply;
+mod search;
+#[cfg(test)]
+mod tests;
+mod width;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
+use alacritty_terminal::term::color::COUNT;
+use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::vte::ansi::{
-    self, Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink,
-    KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor, PrivateMode,
-    Processor, Rgb as VteRgb, StandardCharset, TabulationClearMode,
+    Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor, PrivateMode, Processor,
+    Rgb as VteRgb, StandardCharset, TabulationClearMode,
 };
 
-use unicode_width::UnicodeWidthChar;
-
 use crate::codec::{Codec, Newline, NewlineConverter, SessionEncoding};
+use crate::theme::TerminalPalette;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rgb {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CellColor {
-    Named(AnsiName),
-    Indexed(u8),
-    Rgb(Rgb),
-}
-
-/// Names `vte` uses. Dim names stay distinct so the palette can prefer a
-/// dynamic dim color without inventing a second palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnsiName {
-    Black,
-    Red,
-    Green,
-    Yellow,
-    Blue,
-    Magenta,
-    Cyan,
-    White,
-    BrightBlack,
-    BrightRed,
-    BrightGreen,
-    BrightYellow,
-    BrightBlue,
-    BrightMagenta,
-    BrightCyan,
-    BrightWhite,
-    Foreground,
-    Background,
-    Cursor,
-    DimBlack,
-    DimRed,
-    DimGreen,
-    DimYellow,
-    DimBlue,
-    DimMagenta,
-    DimCyan,
-    DimWhite,
-    BrightForeground,
-    DimForeground,
-}
+use color::map_color;
+pub use color::{AnsiName, CellColor, Rgb};
+pub use modes::{MouseEncoding, MouseMode, TermModes};
+pub use reply::DeviceEvents;
+use reply::{Events, ReplyListener};
+pub use search::SearchStatus;
+#[cfg(test)]
+use width::is_ambiguous_wide;
+use width::put_char;
+pub use width::{ambiguous_wide_auto, AmbiguousWidth, ConsoleEnv};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CellFlags {
@@ -83,6 +52,17 @@ pub struct CellFlags {
     pub strike: bool,
 }
 
+/// How a search marks a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Highlight {
+    #[default]
+    None,
+    /// Part of a match.
+    Match,
+    /// Part of the current match.
+    Current,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenCell {
     pub text: String,
@@ -91,24 +71,67 @@ pub struct ScreenCell {
     pub bg: CellColor,
     pub flags: CellFlags,
     pub selected: bool,
+    pub highlight: Highlight,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl ScreenCell {
+    /// An empty cell, to be filled by `Screen::snapshot_into`.
+    fn blank() -> Self {
+        Self {
+            text: String::new(),
+            width: 1,
+            fg: CellColor::Named(AnsiName::Foreground),
+            bg: CellColor::Named(AnsiName::Background),
+            flags: CellFlags::default(),
+            selected: false,
+            highlight: Highlight::None,
+        }
+    }
+}
+
+/// The cursor shape an application selected (DECSCUSR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorKind {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScreenCursor {
     pub line: i32,
     pub column: usize,
     pub visible: bool,
+    pub shape: CursorKind,
+    pub blinking: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScreenSnapshot {
     pub columns: usize,
     pub rows: usize,
     pub display_offset: usize,
     pub cells: Vec<ScreenCell>,
     /// Indexed overrides from `Term::colors`, including 256/257/258 and dim.
+    /// A named cell color with an override is already `CellColor::Rgb`; the
+    /// indexed colors are resolved against this.
     pub color_overrides: Vec<Option<Rgb>>,
+    /// The default foreground when the remote changed it (OSC 10).
+    pub default_fg: Option<Rgb>,
+    /// The default background when the remote changed it (OSC 11).
+    pub default_bg: Option<Rgb>,
+    /// The cursor color when the remote changed it (OSC 12).
+    pub cursor_color: Option<Rgb>,
     pub cursor: ScreenCursor,
+}
+
+/// The viewport's size and how far it is scrolled back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewport {
+    pub columns: usize,
+    pub rows: usize,
+    pub display_offset: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +147,11 @@ pub(crate) struct ApplyOutcome {
     pub text: Vec<TextAtom>,
     pub replies: Vec<Vec<u8>>,
     pub notes: Vec<String>,
+    /// A new window title; `Some(None)` resets it.
+    pub title: Option<Option<String>>,
+    pub bell: bool,
+    /// OSC 52 text to store in the clipboard.
+    pub clipboard: Option<String>,
 }
 
 struct Size {
@@ -140,39 +168,6 @@ impl Dimensions for Size {
     }
     fn total_lines(&self) -> usize {
         self.screen_lines
-    }
-}
-
-struct ReplyListener {
-    replies: Rc<RefCell<Vec<Vec<u8>>>>,
-    notes: Rc<RefCell<Vec<String>>>,
-}
-
-impl EventListener for ReplyListener {
-    fn send_event(&self, event: Event) {
-        match event {
-            Event::PtyWrite(text) => {
-                if text.is_ascii() {
-                    self.replies.borrow_mut().push(text.into_bytes());
-                } else {
-                    self.notes
-                        .borrow_mut()
-                        .push("Dropped a non-ASCII terminal reply".to_string());
-                }
-            }
-            Event::ClipboardStore(_, _)
-            | Event::ClipboardLoad(_, _)
-            | Event::ColorRequest(_, _)
-            | Event::TextAreaSizeRequest(_)
-            | Event::Bell
-            | Event::Title(_)
-            | Event::ResetTitle
-            | Event::Wakeup
-            | Event::MouseCursorDirty
-            | Event::CursorBlinkingChange
-            | Event::Exit
-            | Event::ChildExit(_) => {}
-        }
     }
 }
 
@@ -199,179 +194,14 @@ fn charset_slot(index: CharsetIndex) -> usize {
     }
 }
 
-/// The `ambiguous_width` setting and `--ambiguous-width` option.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AmbiguousWidth {
-    /// Ambiguous characters take one cell.
-    One,
-    /// Ambiguous characters take two cells.
-    Two,
-    #[default]
-    Auto,
-}
-
-impl AmbiguousWidth {
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.to_ascii_lowercase().as_str() {
-            "1" => Some(Self::One),
-            "2" => Some(Self::Two),
-            "auto" => Some(Self::Auto),
-            _ => None,
-        }
-    }
-
-    /// Whether ambiguous characters are two cells wide on this console.
-    pub fn resolve(self) -> bool {
-        match self {
-            Self::One => false,
-            Self::Two => true,
-            Self::Auto => ambiguous_wide_auto(&ConsoleEnv::from_process()),
-        }
-    }
-}
-
-/// What `auto` looks at. Kept apart from the process so it can be tested.
-/// Environment variables are not used: they are inherited, so a conhost
-/// window started from Windows Terminal or VS Code would still carry
-/// `WT_SESSION` or `TERM_PROGRAM`. The console is asked instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConsoleEnv {
-    pub windows: bool,
-    /// The console window is a visible `ConsoleWindowClass` window, as a real
-    /// conhost's is. A ConPTY host (Windows Terminal, VS Code, Cursor) gives
-    /// a `PseudoConsoleWindow`, which is hidden or empty, and a process
-    /// without a console has none.
-    pub visible_console_window: bool,
-    /// The console output code page (`GetConsoleOutputCP`), if known.
-    pub code_page: Option<u32>,
-}
-
-impl ConsoleEnv {
-    pub fn from_process() -> Self {
-        Self {
-            windows: cfg!(windows),
-            visible_console_window: console_window_visible(),
-            code_page: console_output_cp(),
-        }
-    }
-}
-
-#[cfg(windows)]
-mod win {
-    use std::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        pub fn GetConsoleOutputCP() -> u32;
-        pub fn GetConsoleWindow() -> *mut c_void;
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        pub fn IsWindowVisible(hwnd: *mut c_void) -> i32;
-        pub fn GetClassNameW(hwnd: *mut c_void, text: *mut u16, max: i32) -> i32;
-    }
-}
-
-#[cfg(windows)]
-fn console_output_cp() -> Option<u32> {
-    // SAFETY: no arguments; returns 0 when there is no console.
-    match unsafe { win::GetConsoleOutputCP() } {
-        0 => None,
-        page => Some(page),
-    }
-}
-
-#[cfg(windows)]
-fn console_window_visible() -> bool {
-    // SAFETY: GetConsoleWindow takes no arguments and returns null without a
-    // window; the other calls accept any handle value, and the buffer is as
-    // long as the length passed.
-    unsafe {
-        let hwnd = win::GetConsoleWindow();
-        if hwnd.is_null() || win::IsWindowVisible(hwnd) == 0 {
-            return false;
-        }
-        let mut name = [0u16; 64];
-        let len = win::GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
-        let len = usize::try_from(len).unwrap_or(0);
-        String::from_utf16_lossy(&name[..len]) == "ConsoleWindowClass"
-    }
-}
-
-#[cfg(not(windows))]
-fn console_output_cp() -> Option<u32> {
-    None
-}
-
-#[cfg(not(windows))]
-fn console_window_visible() -> bool {
-    false
-}
-
-/// conhost with a CJK output code page (932, 936, 949, 950) draws ambiguous
-/// characters two cells wide. ConPTY hosts such as Windows Terminal and VS
-/// Code do not, and their console window is a pseudo-window.
-pub fn ambiguous_wide_auto(env: &ConsoleEnv) -> bool {
-    env.windows
-        && env.visible_console_window
-        && matches!(env.code_page, Some(932 | 936 | 949 | 950))
-}
-
-/// Ambiguous East Asian Width: one cell by `unicode-width`, two by its CJK
-/// table. That table leaves Greek and Cyrillic letters at one cell, but
-/// conhost draws them two cells wide (measured on code page 932), so they
-/// are added. Box drawing and block elements stay narrow (conhost draws
-/// them one cell wide).
-pub(crate) fn is_ambiguous_wide(c: char) -> bool {
-    if c.width() != Some(1) || ('\u{2500}'..='\u{259F}').contains(&c) {
-        return false;
-    }
-    c.width_cjk() == Some(2)
-        || matches!(
-            c,
-            '\u{0391}'..='\u{03A1}'
-                | '\u{03A3}'..='\u{03A9}'
-                | '\u{03B1}'..='\u{03C1}'
-                | '\u{03C3}'..='\u{03C9}'
-                | '\u{0401}'
-                | '\u{0410}'..='\u{044F}'
-                | '\u{0451}'
-        )
-}
-
-/// `Term::input`, except an ambiguous character takes two cells when `wide`.
-/// `Term` stores a real 2-cell character (wrap, insert mode and spacers
-/// included); the stand-in is then replaced in the grid. After `input` the
-/// cursor sits past the pair (col - 2), or on the pair's spacer with
-/// `input_needs_wrap` set when the pair ends the row (col - 1).
-fn put_char(term: &mut Term<ReplyListener>, c: char, wide: bool) {
-    if !(wide && is_ambiguous_wide(c)) {
-        term.input(c);
-        return;
-    }
-    term.input('\u{3000}');
-    let cursor = &term.grid().cursor;
-    let (line, col) = (cursor.point.line, cursor.point.column.0);
-    let first = if cursor.input_needs_wrap {
-        col.checked_sub(1)
-    } else {
-        col.checked_sub(2)
-    };
-    if let Some(first) = first {
-        let cell = &mut term.grid_mut()[line][Column(first)];
-        if cell.flags.contains(Flags::WIDE_CHAR) {
-            cell.c = c;
-        }
-    }
-}
-
 /// The handler `Processor::advance` drives. Every call goes to `Term`; the
 /// text calls are also appended to `out` in the same order.
 struct Logged<'a> {
     term: &'a mut Term<ReplyListener>,
     out: &'a mut Vec<TextAtom>,
     charsets: &'a mut Charsets,
+    events: &'a RefCell<Events>,
+    palette: &'a TerminalPalette,
     wide: bool,
 }
 
@@ -425,6 +255,15 @@ impl Handler for Logged<'_> {
         self.term.reset_state();
     }
 
+    fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        self.term.dynamic_color_sequence(prefix, index, terminator);
+        // Answer now, so a later color change in the same chunk does not
+        // alter the answer.
+        self.events
+            .borrow_mut()
+            .answer_color_queries(self.term.colors(), self.palette);
+    }
+
     // `Term` leaves set_mouse_cursor_icon, set_modify_other_keys,
     // report_modify_other_keys and set_scp at the trait defaults (no-ops), so
     // they are not forwarded.
@@ -473,7 +312,6 @@ impl Handler for Logged<'_> {
         fn set_keypad_application_mode(&mut self);
         fn unset_keypad_application_mode(&mut self);
         fn set_color(&mut self, index: usize, color: VteRgb);
-        fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str);
         fn reset_color(&mut self, index: usize);
         fn clipboard_store(&mut self, clipboard: u8, data: &[u8]);
         fn clipboard_load(&mut self, clipboard: u8, terminator: &str);
@@ -496,11 +334,15 @@ pub(crate) struct Screen {
     charsets: Charsets,
     codec: Codec,
     newlines: NewlineConverter,
-    replies: Rc<RefCell<Vec<Vec<u8>>>>,
-    notes: Rc<RefCell<Vec<String>>>,
+    events: Rc<RefCell<Events>>,
+    palette: TerminalPalette,
     columns: usize,
     rows: usize,
     wide: bool,
+    search: Option<search::SearchState>,
+    /// Counts the calls that change the grid, so a search knows its matches
+    /// are stale.
+    content_gen: u64,
 }
 
 impl Screen {
@@ -511,14 +353,15 @@ impl Screen {
         encoding: SessionEncoding,
         newline: Newline,
         wide: bool,
+        palette: TerminalPalette,
     ) -> Self {
         let columns = columns.max(1);
         let rows = rows.max(1);
-        let replies = Rc::new(RefCell::new(Vec::new()));
-        let notes = Rc::new(RefCell::new(Vec::new()));
+        let events = Rc::new(RefCell::new(Events::default()));
         let config = Config {
             scrolling_history: scrollback,
-            osc52: Osc52::Disabled,
+            // Only stores reach the frontend; `Term` still refuses loads.
+            osc52: Osc52::OnlyCopy,
             kitty_keyboard: false,
             ..Config::default()
         };
@@ -529,8 +372,7 @@ impl Screen {
                 screen_lines: rows,
             },
             ReplyListener {
-                replies: Rc::clone(&replies),
-                notes: Rc::clone(&notes),
+                events: Rc::clone(&events),
             },
         );
         Self {
@@ -539,11 +381,13 @@ impl Screen {
             charsets: Charsets::default(),
             codec: Codec::new(encoding),
             newlines: NewlineConverter::new(newline.receive),
-            replies,
-            notes,
+            events,
+            palette,
             columns,
             rows,
             wide,
+            search: None,
+            content_gen: 0,
         }
     }
 
@@ -572,35 +416,50 @@ impl Screen {
         self.newlines.set_mode(newline.receive);
     }
 
+    /// Replace the theme palette that color queries (OSC 4, 10, 11, 12)
+    /// answer with. Colors the remote set itself still win.
+    pub(crate) fn set_palette(&mut self, palette: TerminalPalette) {
+        self.palette = palette;
+    }
+
     fn feed_utf8(&mut self, decoded: &[u8]) -> ApplyOutcome {
         let converted = self.newlines.push(decoded);
         self.feed_converted(&converted)
     }
 
     fn feed_converted(&mut self, converted: &[u8]) -> ApplyOutcome {
+        self.content_gen += 1;
         let mut text = Vec::new();
         let mut handler = Logged {
             term: &mut self.term,
             out: &mut text,
             charsets: &mut self.charsets,
+            events: &self.events,
+            palette: &self.palette,
             wide: self.wide,
         };
         self.parser.advance(&mut handler, converted);
+        let mut events = self.events.borrow_mut();
         ApplyOutcome {
             text,
-            replies: self.replies.borrow_mut().drain(..).collect(),
-            notes: self.notes.borrow_mut().drain(..).collect(),
+            replies: std::mem::take(&mut events.replies),
+            notes: std::mem::take(&mut events.notes),
+            title: events.title.take(),
+            bell: std::mem::take(&mut events.bell),
+            clipboard: events.clipboard.take(),
         }
     }
 
     /// Local echo. This does not touch the receive codec or the text log.
     pub(crate) fn echo_text(&mut self, text: &str) {
+        self.content_gen += 1;
         for ch in text.chars() {
             put_char(&mut self.term, ch, self.wide);
         }
     }
 
     pub(crate) fn echo_newline(&mut self) {
+        self.content_gen += 1;
         self.term.carriage_return();
         self.term.linefeed();
     }
@@ -611,6 +470,7 @@ impl Screen {
         if columns == self.columns && rows == self.rows {
             return;
         }
+        self.content_gen += 1;
         self.columns = columns;
         self.rows = rows;
         self.term.resize(Size {
@@ -619,12 +479,13 @@ impl Screen {
         });
     }
 
-    pub(crate) fn app_cursor(&self) -> bool {
-        self.term.mode().contains(TermMode::APP_CURSOR)
+    /// The modes that decide what keys, mouse and focus send.
+    pub(crate) fn modes(&self) -> TermModes {
+        TermModes::from_term(*self.term.mode())
     }
 
     pub(crate) fn bracketed_paste(&self) -> bool {
-        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+        self.modes().bracketed_paste
     }
 
     pub(crate) fn scroll_lines(&mut self, delta: i32) {
@@ -669,16 +530,30 @@ impl Screen {
     }
 
     pub(crate) fn snapshot(&self) -> ScreenSnapshot {
+        let mut snapshot = ScreenSnapshot::default();
+        self.snapshot_into(&mut snapshot);
+        snapshot
+    }
+
+    /// Fill `out` with the viewport. The cells (and their text) of an earlier
+    /// fill are reused, so a steady-size screen allocates nothing.
+    pub(crate) fn snapshot_into(&self, out: &mut ScreenSnapshot) {
         let content = self.term.renderable_content();
-        let mut cells = Vec::new();
+        let colors = content.colors;
+        let mut used = 0;
         for indexed in content.display_iter {
             let cell = indexed.cell;
-            let mut text = String::new();
-            text.push(cell.c);
-            if let Some(extra) = cell.zerowidth() {
-                text.extend(extra.iter().copied());
+            if used == out.cells.len() {
+                out.cells.push(ScreenCell::blank());
             }
-            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+            let slot = &mut out.cells[used];
+            used += 1;
+            slot.text.clear();
+            slot.text.push(cell.c);
+            if let Some(extra) = cell.zerowidth() {
+                slot.text.extend(extra.iter().copied());
+            }
+            slot.width = if cell.flags.contains(Flags::WIDE_CHAR) {
                 2
             } else if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                 || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
@@ -687,46 +562,53 @@ impl Screen {
             } else {
                 1
             };
-            let selected = content
+            slot.selected = content
                 .selection
                 .as_ref()
                 .is_some_and(|range| range.contains(indexed.point));
-            cells.push(ScreenCell {
-                text,
-                width,
-                fg: map_color(cell.fg),
-                bg: map_color(cell.bg),
-                flags: CellFlags {
-                    inverse: cell.flags.contains(Flags::INVERSE),
-                    bold: cell.flags.contains(Flags::BOLD),
-                    italic: cell.flags.contains(Flags::ITALIC),
-                    dim: cell.flags.contains(Flags::DIM),
-                    underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
-                    strike: cell.flags.contains(Flags::STRIKEOUT),
-                },
-                selected,
-            });
+            slot.highlight = Highlight::None;
+            slot.fg = map_color(cell.fg, colors);
+            slot.bg = map_color(cell.bg, colors);
+            slot.flags = CellFlags {
+                inverse: cell.flags.contains(Flags::INVERSE),
+                bold: cell.flags.contains(Flags::BOLD),
+                italic: cell.flags.contains(Flags::ITALIC),
+                dim: cell.flags.contains(Flags::DIM),
+                underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                strike: cell.flags.contains(Flags::STRIKEOUT),
+            };
         }
-        let mut color_overrides = Vec::with_capacity(269);
-        for index in 0..269 {
-            color_overrides.push(content.colors[index].map(|rgb| Rgb {
-                r: rgb.r,
-                g: rgb.g,
-                b: rgb.b,
-            }));
-        }
-        let shape_hidden = content.cursor.shape == ansi::CursorShape::Hidden;
-        ScreenSnapshot {
+        out.cells.truncate(used);
+        self.mark_matches(&mut out.cells);
+        out.color_overrides.clear();
+        out.color_overrides
+            .extend((0..COUNT).map(|index| colors[index].map(Rgb::from)));
+        let style = self.term.cursor_style();
+        out.columns = self.columns;
+        out.rows = self.rows;
+        out.display_offset = content.display_offset;
+        out.default_fg = colors[NamedColor::Foreground].map(Rgb::from);
+        out.default_bg = colors[NamedColor::Background].map(Rgb::from);
+        out.cursor_color = colors[NamedColor::Cursor].map(Rgb::from);
+        out.cursor = ScreenCursor {
+            line: content.cursor.point.line.0,
+            column: content.cursor.point.column.0,
+            visible: content.cursor.shape != CursorShape::Hidden,
+            shape: match style.shape {
+                CursorShape::Underline => CursorKind::Underline,
+                CursorShape::Beam => CursorKind::Beam,
+                _ => CursorKind::Block,
+            },
+            blinking: style.blinking,
+        };
+    }
+
+    /// The viewport's size and scroll position, without building a snapshot.
+    pub(crate) fn viewport(&self) -> Viewport {
+        Viewport {
             columns: self.columns,
             rows: self.rows,
-            display_offset: content.display_offset,
-            cells,
-            color_overrides,
-            cursor: ScreenCursor {
-                line: content.cursor.point.line.0,
-                column: content.cursor.point.column.0,
-                visible: !shape_hidden,
-            },
+            display_offset: self.term.grid().display_offset(),
         }
     }
 
@@ -744,310 +626,5 @@ impl Screen {
         rows.into_iter()
             .map(|row| row.trim_end().to_string())
             .collect()
-    }
-}
-
-fn map_color(color: Color) -> CellColor {
-    match color {
-        Color::Spec(rgb) => CellColor::Rgb(Rgb {
-            r: rgb.r,
-            g: rgb.g,
-            b: rgb.b,
-        }),
-        Color::Indexed(index) => CellColor::Indexed(index),
-        Color::Named(name) => CellColor::Named(map_named(name)),
-    }
-}
-
-fn map_named(name: NamedColor) -> AnsiName {
-    match name {
-        NamedColor::Black => AnsiName::Black,
-        NamedColor::Red => AnsiName::Red,
-        NamedColor::Green => AnsiName::Green,
-        NamedColor::Yellow => AnsiName::Yellow,
-        NamedColor::Blue => AnsiName::Blue,
-        NamedColor::Magenta => AnsiName::Magenta,
-        NamedColor::Cyan => AnsiName::Cyan,
-        NamedColor::White => AnsiName::White,
-        NamedColor::BrightBlack => AnsiName::BrightBlack,
-        NamedColor::BrightRed => AnsiName::BrightRed,
-        NamedColor::BrightGreen => AnsiName::BrightGreen,
-        NamedColor::BrightYellow => AnsiName::BrightYellow,
-        NamedColor::BrightBlue => AnsiName::BrightBlue,
-        NamedColor::BrightMagenta => AnsiName::BrightMagenta,
-        NamedColor::BrightCyan => AnsiName::BrightCyan,
-        NamedColor::BrightWhite => AnsiName::BrightWhite,
-        NamedColor::Foreground => AnsiName::Foreground,
-        NamedColor::Background => AnsiName::Background,
-        NamedColor::Cursor => AnsiName::Cursor,
-        NamedColor::DimBlack => AnsiName::DimBlack,
-        NamedColor::DimRed => AnsiName::DimRed,
-        NamedColor::DimGreen => AnsiName::DimGreen,
-        NamedColor::DimYellow => AnsiName::DimYellow,
-        NamedColor::DimBlue => AnsiName::DimBlue,
-        NamedColor::DimMagenta => AnsiName::DimMagenta,
-        NamedColor::DimCyan => AnsiName::DimCyan,
-        NamedColor::DimWhite => AnsiName::DimWhite,
-        NamedColor::BrightForeground => AnsiName::BrightForeground,
-        NamedColor::DimForeground => AnsiName::DimForeground,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::codec::{Newline, ReceiveNewline, TransmitNewline};
-
-    fn screen_with(columns: usize, wide: bool) -> Screen {
-        Screen::new(
-            columns,
-            24,
-            1000,
-            SessionEncoding::Utf8,
-            Newline {
-                receive: ReceiveNewline::Cr,
-                transmit: TransmitNewline::Cr,
-            },
-            wide,
-        )
-    }
-
-    fn screen() -> Screen {
-        screen_with(80, false)
-    }
-
-    #[test]
-    fn hello_crlf_is_visible_without_a_port() {
-        let mut screen = screen();
-        screen.apply_bytes(b"hello\r\n");
-        assert_eq!(screen.visible_rows()[0], "hello");
-    }
-
-    #[test]
-    fn auto_newline_keeps_a_redrawn_prompt_on_one_row() {
-        let mut screen = Screen::new(
-            80,
-            24,
-            1000,
-            SessionEncoding::Utf8,
-            Newline {
-                receive: ReceiveNewline::Auto,
-                transmit: TransmitNewline::Cr,
-            },
-            false,
-        );
-        screen.apply_bytes(b"line one\r\nline two\nnexia> ");
-        let mut typed = String::new();
-        for ch in "serial".chars() {
-            typed.push(ch);
-            let redraw = format!("\rnexia> {typed}\x1b[0K\r\x1b[{}C", 7 + typed.len());
-            screen.apply_bytes(redraw.as_bytes());
-        }
-        let rows = screen.visible_rows();
-        assert_eq!(&rows[..3], ["line one", "line two", "nexia> serial"]);
-        assert!(rows[3..].iter().all(|row| row.is_empty()));
-    }
-
-    #[test]
-    fn sgr_red_then_reset() {
-        let mut screen = screen();
-        screen.apply_bytes(b"\x1b[31mR\x1b[0mD");
-        let snap = screen.snapshot();
-        assert_eq!(snap.cells[0].text, "R");
-        assert_eq!(snap.cells[0].fg, CellColor::Named(AnsiName::Red));
-        assert_eq!(snap.cells[1].fg, CellColor::Named(AnsiName::Foreground));
-    }
-
-    #[test]
-    fn wide_character_occupies_two_cells() {
-        let mut screen = screen();
-        screen.apply_bytes("あ".as_bytes());
-        let snap = screen.snapshot();
-        assert_eq!(snap.cells[0].text, "あ");
-        assert_eq!(snap.cells[0].width, 2);
-        assert_eq!(snap.cells[1].width, 0);
-    }
-
-    #[test]
-    fn combining_mark_stays_on_the_cell() {
-        let mut screen = screen();
-        screen.apply_bytes("e\u{0301}".as_bytes());
-        let snap = screen.snapshot();
-        assert!(snap.cells[0].text.contains('e'));
-        assert!(snap.cells[0].text.contains('\u{0301}'));
-        assert_eq!(snap.cells[0].width, 1);
-    }
-
-    #[test]
-    fn primary_da_and_status_are_ascii_replies() {
-        let mut screen = screen();
-        let da = screen.apply_bytes(b"\x1b[c");
-        assert_eq!(da.replies, vec![b"\x1b[?6c".to_vec()]);
-        let status = screen.apply_bytes(b"\x1b[5n");
-        assert_eq!(status.replies, vec![b"\x1b[0n".to_vec()]);
-    }
-
-    #[test]
-    fn alt_screen_switch_restores_primary_text() {
-        let mut screen = screen();
-        screen.apply_bytes(b"primary");
-        screen.apply_bytes(b"\x1b[?1049h");
-        screen.apply_bytes(b"alternate");
-        let alt = screen.visible_rows()[0].trim().to_string();
-        screen.apply_bytes(b"\x1b[?1049l");
-        let primary = screen.visible_rows()[0].trim().to_string();
-        // Term clears the alternate screen on entry and restores the primary
-        // grid on exit. The expectation follows Term, not a pixel match with
-        // Tera Term.
-        assert_eq!(alt, "alternate");
-        assert_eq!(primary, "primary");
-    }
-
-    #[test]
-    fn shift_jis_escape_is_a_cursor_command_not_a_prolonged_sound() {
-        let mut screen = Screen::new(
-            80,
-            24,
-            100,
-            SessionEncoding::ShiftJis,
-            Newline {
-                receive: ReceiveNewline::Cr,
-                transmit: TransmitNewline::Cr,
-            },
-            false,
-        );
-        screen.apply_bytes(&[0x81, 0x1B, 0x5B, 0x48]);
-        let row = &screen.visible_rows()[0];
-        assert!(row.contains('\u{FFFD}'));
-        assert!(!row.contains('ー'), "{row}");
-    }
-
-    #[test]
-    fn the_ambiguous_rule_follows_unicode_width() {
-        for c in ['\u{2460}', '\u{00B0}', '\u{00D7}', '\u{03B1}', '\u{2605}'] {
-            assert!(is_ambiguous_wide(c), "{c:?}");
-        }
-        // Box drawing and blocks stay narrow; ASCII and Latin-1 letters
-        // are narrow in both tables; CJK is wide in both (not ambiguous).
-        for c in [
-            '\u{2500}', '\u{2502}', '\u{2588}', '\u{259F}', 'A', '\u{00E9}',
-        ] {
-            assert!(!is_ambiguous_wide(c), "{c:?}");
-        }
-        for c in ['\u{3042}', '\u{6F22}', '\u{FF21}'] {
-            assert!(!is_ambiguous_wide(c), "{c:?}");
-        }
-    }
-
-    #[test]
-    fn an_ambiguous_char_takes_two_cells_and_keeps_its_identity() {
-        let mut screen = screen_with(80, true);
-        screen.apply_bytes("a\u{2460}b".as_bytes());
-        let snap = screen.snapshot();
-        assert_eq!(snap.cells[1].text, "\u{2460}");
-        assert_eq!(snap.cells[1].width, 2);
-        assert_eq!(snap.cells[2].width, 0);
-        assert_eq!(snap.cells[3].text, "b");
-        assert_eq!(snap.cursor.column, 4);
-        assert_eq!(screen.visible_rows()[0], "a\u{2460}b");
-    }
-
-    #[test]
-    fn mode_off_leaves_ambiguous_chars_narrow() {
-        let mut screen = screen_with(80, false);
-        screen.apply_bytes("a\u{2460}b".as_bytes());
-        let snap = screen.snapshot();
-        assert_eq!(snap.cells[1].width, 1);
-        assert_eq!(snap.cells[2].text, "b");
-        assert_eq!(snap.cursor.column, 3);
-    }
-
-    #[test]
-    fn real_wide_characters_are_unchanged_in_either_mode() {
-        for wide in [false, true] {
-            let mut screen = screen_with(80, wide);
-            screen.apply_bytes("\u{3042}x".as_bytes());
-            let snap = screen.snapshot();
-            assert_eq!(snap.cells[0].text, "\u{3042}");
-            assert_eq!(snap.cells[0].width, 2);
-            assert_eq!(snap.cells[2].text, "x");
-        }
-    }
-
-    #[test]
-    fn a_wide_ambiguous_char_in_the_last_column_wraps_whole() {
-        let mut screen = screen_with(10, true);
-        screen.apply_bytes("123456789\u{2460}z".as_bytes());
-        let snap = screen.snapshot();
-        let row1 = &snap.cells[10..20];
-        assert_eq!(row1[0].text, "\u{2460}");
-        assert_eq!(row1[0].width, 2);
-        assert_eq!(row1[1].width, 0);
-        assert_eq!(row1[2].text, "z");
-        // The last cell of row 0 is a leading spacer, not the character.
-        assert_eq!(snap.cells[9].width, 0);
-        assert_eq!(screen.visible_rows()[0], "123456789");
-    }
-
-    #[test]
-    fn a_pair_that_ends_the_row_exactly_keeps_the_real_char() {
-        let mut screen = screen_with(10, true);
-        screen.apply_bytes("12345678\u{2460}".as_bytes());
-        let snap = screen.snapshot();
-        assert_eq!(snap.cells[8].text, "\u{2460}");
-        assert_eq!(snap.cells[8].width, 2);
-        assert_eq!(snap.cells[9].width, 0);
-        screen.apply_bytes(b"z");
-        assert_eq!(screen.snapshot().cells[10].text, "z");
-    }
-
-    #[test]
-    fn copied_text_has_the_real_chars_and_no_spacers() {
-        let mut screen = screen_with(20, true);
-        screen.apply_bytes("a\u{2460}\u{00B0}b".as_bytes());
-        screen.select_start(0, 0);
-        screen.select_update(0, 5);
-        assert_eq!(
-            screen.selected_text().unwrap().trim_end(),
-            "a\u{2460}\u{00B0}b"
-        );
-    }
-
-    #[test]
-    fn the_log_atoms_and_echo_keep_the_real_char() {
-        let mut screen = screen_with(20, true);
-        let outcome = screen.apply_bytes("\u{2460}".as_bytes());
-        assert_eq!(outcome.text, vec![TextAtom::Char('\u{2460}')]);
-        screen.echo_text("\u{00D7}");
-        assert_eq!(screen.visible_rows()[0], "\u{2460}\u{00D7}");
-        assert_eq!(screen.snapshot().cells[2].width, 2);
-    }
-
-    #[test]
-    fn auto_follows_the_console() {
-        let env = |windows, visible, page| ConsoleEnv {
-            windows,
-            visible_console_window: visible,
-            code_page: page,
-        };
-        for page in [932, 936, 949, 950] {
-            assert!(ambiguous_wide_auto(&env(true, true, Some(page))));
-        }
-        assert!(!ambiguous_wide_auto(&env(true, true, Some(437))));
-        assert!(!ambiguous_wide_auto(&env(true, true, Some(65001))));
-        assert!(!ambiguous_wide_auto(&env(true, true, None)));
-        // A hidden console window is a ConPTY host (or no console at all).
-        assert!(!ambiguous_wide_auto(&env(true, false, Some(932))));
-        assert!(!ambiguous_wide_auto(&env(false, true, Some(932))));
-    }
-
-    #[test]
-    fn the_setting_parses_and_fixed_values_ignore_the_console() {
-        assert_eq!(AmbiguousWidth::parse("1"), Some(AmbiguousWidth::One));
-        assert_eq!(AmbiguousWidth::parse("2"), Some(AmbiguousWidth::Two));
-        assert_eq!(AmbiguousWidth::parse("AUTO"), Some(AmbiguousWidth::Auto));
-        assert_eq!(AmbiguousWidth::parse("3"), None);
-        assert!(!AmbiguousWidth::One.resolve());
-        assert!(AmbiguousWidth::Two.resolve());
     }
 }

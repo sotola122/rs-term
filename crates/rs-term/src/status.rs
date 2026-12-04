@@ -1,26 +1,42 @@
-//! One status line: link symbol, port, frame and encoding on the left; log,
-//! RX/TX and a message on the right, or the command list while the prefix is
-//! armed.
+//! One status line: link symbol, port, frame, encoding and the modem lines on
+//! the left; log, RX/TX and a message on the right, or the command list
+//! while the prefix is armed.
+
+use std::sync::LazyLock;
 
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use rs_term_core::{Rgb, Severity, UiColors};
+use rs_term_core::{ModemLines, Rgb, Severity, UiColors};
+
+use crate::keys::COMMANDS;
 
 /// Cut text ends with ASCII dots: "…" is two cells wide on a Japanese
 /// console (code page 932), which would overflow the row by one cell.
 pub const ELLIPSIS: &str = "...";
 
-/// What the right side shows while the prefix is armed.
-pub const PREFIX_COMMANDS: &str = "c connect  d disconnect  r reconnect  b break  l log  L stop log  s send  f file  u baud  e encoding  p paste  t theme  ? help  q quit  Esc cancel";
+/// What the right side shows while the prefix is armed: every command of
+/// the table as `key label`.
+pub static PREFIX_COMMANDS: LazyLock<String> = LazyLock::new(|| {
+    let items: Vec<String> = COMMANDS
+        .iter()
+        .map(|spec| format!("{} {}", spec.key_text(), spec.label))
+        .collect();
+    items.join("  ")
+});
 
 /// The keys alone, for when the full list does not fit.
-pub const PREFIX_KEYS: &str = "c d r b l L s f u e p t ? q Esc";
+pub static PREFIX_KEYS: LazyLock<String> = LazyLock::new(|| {
+    let keys: Vec<String> = COMMANDS.iter().map(|spec| spec.key_text()).collect();
+    keys.join(" ")
+});
 
 /// The link as the status line shows it: one ASCII symbol and its color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
     Disconnected,
     Opening,
+    /// Closed and about to be reopened: after a loss, or a release.
+    Waiting,
     Open,
     Lost,
 }
@@ -29,7 +45,7 @@ impl LinkState {
     fn symbol(self) -> &'static str {
         match self {
             Self::Disconnected => "-",
-            Self::Opening => "~",
+            Self::Opening | Self::Waiting => "~",
             Self::Open => "*",
             Self::Lost => "!",
         }
@@ -38,7 +54,7 @@ impl LinkState {
     fn color(self, ui: &UiColors) -> Color {
         match self {
             Self::Open => color(ui.ok),
-            Self::Opening => color(ui.warn),
+            Self::Opening | Self::Waiting => color(ui.warn),
             Self::Lost => color(ui.error),
             Self::Disconnected => color(ui.muted),
         }
@@ -47,6 +63,26 @@ impl LinkState {
 
 fn color(rgb: Rgb) -> Color {
     Color::Rgb(rgb.r, rgb.g, rgb.b)
+}
+
+/// ` CTS DSR CD RI` after two blank cells; a line is in the ok color while
+/// asserted and muted while not.
+fn modem_spans(lines: ModemLines, ui: &UiColors, normal: Style) -> Vec<Span<'static>> {
+    let mut group = vec![Span::styled("  ", normal)];
+    let items = [
+        ("CTS", lines.cts),
+        ("DSR", lines.dsr),
+        ("CD", lines.cd),
+        ("RI", lines.ri),
+    ];
+    for (at, (name, asserted)) in items.into_iter().enumerate() {
+        if at > 0 {
+            group.push(Span::styled(" ", normal));
+        }
+        let tone = if asserted { ui.ok } else { ui.muted };
+        group.push(Span::styled(name, normal.fg(color(tone))));
+    }
+    group
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +97,8 @@ pub struct StatusView {
     pub rx: u64,
     pub tx: u64,
     pub message: Option<(Severity, String)>,
+    /// The input modem lines of the open port, `None` when unknown.
+    pub modem: Option<ModemLines>,
 }
 
 const GAP: usize = 2;
@@ -89,7 +127,10 @@ fn cut(text: &str, room: usize) -> Option<String> {
 /// The status line for a row `width` cells wide. The left items (link
 /// symbol, port, frame, encoding) are whole. The state items (`LOG`, `RX`,
 /// `TX`) sit at the right edge and are dropped if they do not fit beside the
-/// left items. A message goes just left of them in the room that remains,
+/// left items. When the port reports its modem lines, `CTS DSR CD RI` follow
+/// the encoding (asserted in the ok color, the others muted); that group is
+/// the first to go, kept only while the state still fits beside it. A
+/// message goes just left of the state in the room that remains,
 /// cut with `...` by display width, or dropped if even `...` does not fit.
 ///
 /// The link symbol is always the first cell. While the prefix is armed the
@@ -120,16 +161,16 @@ pub fn status_line(view: &StatusView, width: u16) -> Line<'static> {
     let mut left: usize = spans.iter().map(Span::width).sum();
     if view.prefix {
         let fits = |left: usize, list: &str| left + GAP + Span::raw(list).width() <= width;
-        let mut list = PREFIX_COMMANDS;
+        let mut list: &str = &PREFIX_COMMANDS;
         if !fits(left, list) {
-            list = PREFIX_KEYS;
+            list = &PREFIX_KEYS;
             if !fits(left, list) {
                 // Give the whole row to the list: keep the symbol and PREFIX.
                 spans.truncate(2);
                 spans[1] = Span::styled(" PREFIX", normal.fg(warn));
                 left = spans.iter().map(Span::width).sum();
-                if fits(left, PREFIX_COMMANDS) {
-                    list = PREFIX_COMMANDS;
+                if fits(left, &PREFIX_COMMANDS) {
+                    list = &PREFIX_COMMANDS;
                 }
             }
         }
@@ -145,6 +186,15 @@ pub fn status_line(view: &StatusView, width: u16) -> Line<'static> {
     let state_w = Span::raw(state.as_str()).width();
     if left + GAP + state_w > width {
         return Line::from(spans);
+    }
+    // The modem lines are the first to go: only with room beside the state.
+    if let Some(lines) = view.modem {
+        let group = modem_spans(lines, ui, normal);
+        let group_w: usize = group.iter().map(Span::width).sum();
+        if left + group_w + GAP + state_w <= width {
+            spans.extend(group);
+            left += group_w;
+        }
     }
     let mut used = left + state_w;
     let mut shown = None;
@@ -235,6 +285,7 @@ mod tests {
             rx: 12,
             tx: 3,
             message: message.map(|(severity, text)| (severity, text.to_string())),
+            modem: None,
         }
     }
 
@@ -354,6 +405,7 @@ mod tests {
         for (link, symbol, rgb) in [
             (LinkState::Open, "*", ui.ok),
             (LinkState::Opening, "~", ui.warn),
+            (LinkState::Waiting, "~", ui.warn),
             (LinkState::Lost, "!", ui.error),
             (LinkState::Disconnected, "-", ui.muted),
         ] {
@@ -380,10 +432,15 @@ mod tests {
         let row = render(&view, 120);
         assert!(row.starts_with(ARMED), "{row:?}");
         assert!(!row.contains("port busy") && !row.contains("RX"), "{row:?}");
-        // 120 - 43 = 77 cells: the full list (146) does not fit, the keys do.
-        assert!(row.ends_with(&format!("  {PREFIX_KEYS}")), "{row:?}");
+        // 120 - 43 = 77 cells: the full list does not fit, the keys do.
+        assert!(cells(&PREFIX_COMMANDS) > 77);
+        assert!(
+            row.ends_with(&format!("  {}", PREFIX_KEYS.as_str())),
+            "{row:?}"
+        );
         assert_eq!(cells(&row), 120);
-        let row = render(&view, 250);
+        let wide = (cells(ARMED) + GAP + cells(&PREFIX_COMMANDS)) as u16;
+        let row = render(&view, wide);
         assert!(row.ends_with("q quit  Esc cancel"), "{row:?}");
         assert!(row.contains("c connect  d disconnect"), "{row:?}");
         assert!(!row.contains("..."), "{row:?}");
@@ -393,34 +450,55 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_lists_come_from_the_command_table() {
+        let table: Vec<String> = COMMANDS
+            .iter()
+            .map(|spec| format!("{} {}", spec.key_text(), spec.label))
+            .collect();
+        assert_eq!(*PREFIX_COMMANDS, table.join("  "));
+        let keys: Vec<String> = COMMANDS.iter().map(|spec| spec.key_text()).collect();
+        assert_eq!(*PREFIX_KEYS, keys.join(" "));
+        assert!(PREFIX_COMMANDS.is_ascii() && PREFIX_KEYS.is_ascii());
+        assert!(PREFIX_COMMANDS.starts_with("c connect  d disconnect  r reconnect  h release"));
+        assert!(PREFIX_COMMANDS.ends_with("q quit  Esc cancel"));
+    }
+
+    #[test]
     fn the_prefix_list_falls_back_to_keys_and_then_to_dots() {
         let mut view = sample(None);
         view.prefix = true;
         let left = cells(ARMED);
-        let keys = cells(PREFIX_KEYS);
-        let full = cells(PREFIX_COMMANDS);
-        assert_eq!((left, keys, full), (43, 31, 146));
+        let keys = cells(&PREFIX_KEYS);
+        let full = cells(&PREFIX_COMMANDS);
+        assert_eq!(left, 43);
+        assert!(keys < full);
         let row = render(&view, (left + 2 + full) as u16);
-        assert_eq!(row, format!("{ARMED}  {PREFIX_COMMANDS}"));
+        assert_eq!(row, format!("{ARMED}  {}", PREFIX_COMMANDS.as_str()));
         let row = render(&view, (left + 1 + full) as u16);
         assert!(row.starts_with("* PREFIX  /dev"), "{row:?}");
-        assert!(row.ends_with(&format!("  {PREFIX_KEYS}")), "{row:?}");
+        assert!(
+            row.ends_with(&format!("  {}", PREFIX_KEYS.as_str())),
+            "{row:?}"
+        );
         // The keys fit exactly beside the left items.
         let row = render(&view, (left + 2 + keys) as u16);
-        assert_eq!(row, format!("{ARMED}  {PREFIX_KEYS}"));
-        let row = render(&view, 80);
-        let pad = " ".repeat(80 - left - keys);
-        assert_eq!(row, format!("{ARMED}{pad}{PREFIX_KEYS}"));
+        assert_eq!(row, format!("{ARMED}  {}", PREFIX_KEYS.as_str()));
+        // Wider than the keys but narrower than the full list: keys, padded.
+        let width = left + 2 + keys + 5;
+        assert!(width < left + 2 + full);
+        let row = render(&view, width as u16);
+        let pad = " ".repeat(width - left - keys);
+        assert_eq!(row, format!("{ARMED}{pad}{}", PREFIX_KEYS.as_str()));
         // One cell short of the keys beside the left items: collapsed.
         let row = render(&view, (left + 1 + keys) as u16);
         assert!(row.starts_with("* PREFIX "), "{row:?}");
         assert!(!row.contains("/dev/ttyUSB0"), "{row:?}");
-        assert!(row.ends_with(PREFIX_KEYS), "{row:?}");
+        assert!(row.ends_with(PREFIX_KEYS.as_str()), "{row:?}");
         // Collapsed rows: exact fit, then cut with dots, then nothing.
-        let row = render(&view, 8 + 2 + 31);
-        assert_eq!(row, format!("* PREFIX  {PREFIX_KEYS}"));
-        let row = render(&view, 8 + 2 + 30);
-        assert_eq!(row, "* PREFIX  c d r b l L s f u e p t ? q...");
+        let row = render(&view, (8 + 2 + keys) as u16);
+        assert_eq!(row, format!("* PREFIX  {}", PREFIX_KEYS.as_str()));
+        let row = render(&view, (8 + 2 + keys - 1) as u16);
+        assert_eq!(row, format!("* PREFIX  {}...", &PREFIX_KEYS[..keys - 4]));
         let row = render(&view, 8 + 2 + 3 - 1);
         assert_eq!(row.trim_end(), "* PREFIX");
     }
@@ -457,6 +535,7 @@ mod tests {
         for link in [
             LinkState::Disconnected,
             LinkState::Opening,
+            LinkState::Waiting,
             LinkState::Open,
             LinkState::Lost,
         ] {
@@ -476,5 +555,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    const GROUP: &str = "  CTS DSR CD RI";
+
+    fn with_modem(cts: bool, dsr: bool, cd: bool, ri: bool) -> StatusView {
+        let mut view = sample(None);
+        view.modem = Some(ModemLines { cts, dsr, cd, ri });
+        view
+    }
+
+    #[test]
+    fn the_modem_lines_follow_the_encoding_in_ok_or_muted_color() {
+        let view = with_modem(true, false, true, false);
+        assert_eq!(cells(GROUP), 15);
+        let row = render(&view, 80);
+        let pad = " ".repeat(80 - cells(LEFT) - cells(GROUP) - cells(STATE));
+        assert_eq!(row, format!("{LEFT}{GROUP}{pad}{STATE}"));
+        let line = status_line(&view, 80);
+        let tone = |name: &str| {
+            line.spans
+                .iter()
+                .find(|span| span.content == name)
+                .and_then(|span| span.style.fg)
+        };
+        let ui = view.colors;
+        assert_eq!(tone("CTS"), Some(color(ui.ok)));
+        assert_eq!(tone("DSR"), Some(color(ui.muted)));
+        assert_eq!(tone("CD"), Some(color(ui.ok)));
+        assert_eq!(tone("RI"), Some(color(ui.muted)));
+    }
+
+    #[test]
+    fn all_lines_low_are_still_listed_and_unknown_lines_are_absent() {
+        let low = status_line(&with_modem(false, false, false, false), 80);
+        let muted = Some(color(sample(None).colors.muted));
+        for name in ["CTS", "DSR", "CD", "RI"] {
+            let span = low.spans.iter().find(|span| span.content == name).unwrap();
+            assert_eq!(span.style.fg, muted, "{name}");
+        }
+        let row = render(&sample(None), 80);
+        assert_eq!(row, expected("", 80));
+        assert!(!row.contains("CTS"), "{row:?}");
+    }
+
+    #[test]
+    fn the_modem_lines_are_dropped_before_the_state() {
+        let view = with_modem(true, true, true, true);
+        // Left, group, gap and state exactly.
+        let full = (cells(LEFT) + cells(GROUP) + GAP + cells(STATE)) as u16;
+        assert_eq!(render(&view, full), format!("{LEFT}{GROUP}  {STATE}"));
+        // One cell less: the group goes, the state stays.
+        assert_eq!(render(&view, full - 1), expected("", full as usize - 1));
+        let state_only = (cells(LEFT) + GAP + cells(STATE)) as u16;
+        assert_eq!(render(&view, state_only), format!("{LEFT}  {STATE}"));
+        // Then the state goes and the left is whole, without the group.
+        let line = status_line(&view, state_only - 1);
+        assert_eq!(line.to_string(), LEFT);
+    }
+
+    #[test]
+    fn an_armed_prefix_hides_the_modem_lines() {
+        let mut view = with_modem(true, true, true, true);
+        view.prefix = true;
+        assert!(!render(&view, 120).contains("CTS"));
     }
 }

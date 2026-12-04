@@ -1,98 +1,200 @@
 //! Full-screen layout: terminal grid, one status line, modal dialogs.
 
 use std::num::NonZeroU16;
+use std::sync::LazyLock;
 
+use crossterm::cursor::SetCursorStyle;
 use ratatui::buffer::{Buffer, CellDiffOption};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph, Widget, Wrap};
 use ratatui::Frame;
 use rs_term_core::{
-    line_to_viewport, AnsiName, CellColor, Rgb, ScreenCell, ScreenSnapshot, TerminalPalette,
+    line_to_viewport, AnsiName, CellColor, CursorKind, Highlight, Rgb, ScreenCell, ScreenSnapshot,
+    TerminalPalette,
 };
 
 use crate::app::{App, ModalBody};
-use crate::status::{status_line, ELLIPSIS};
+use crate::keys::command_help;
+use crate::status::{status_line, StatusView, ELLIPSIS};
 
-pub const HELP: &str = "Prefix key (default Ctrl+A), then:
+/// The help overlay. The command lines come from the command table.
+pub static HELP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "Prefix key (default Ctrl+A), then:
 
-  c  connect          d  disconnect       r  reconnect
-  b  break (250 ms)
-  l  log (start)      L  stop log
-  s  send (a string)  f  file (send a file)
-  u  baud             e  encoding
-  p  paste (clipboard); Shift+Insert does it without the prefix
-  t  theme (pick one)
-  ?  help             q  quit
-  Prefix again        send the prefix's control byte
-  Esc                 cancel
+{}  Prefix again  send the prefix's control byte
 
-Scrolling   mouse wheel, PgUp / PgDn; Enter jumps to the latest output
+Scrolling   mouse wheel, Shift+PgUp / PgDn; Enter jumps to the latest output
 Copy        drag (OSC 52, and the clipboard when it can be opened)
 Ctrl+C goes to the port; it does not quit. Quit with the prefix, then q.
 
 Esc closes this (Up / Down scroll on a small screen)
-";
+",
+        command_help()
+    )
+});
 
-pub fn draw(frame: &mut Frame, app: &App) {
+/// Draws the whole screen. Returns the style the host terminal's cursor must
+/// have when it was placed in the terminal pane (see [`cursor_mode`]), `None`
+/// when it stays hidden.
+#[cfg(test)]
+pub fn draw(frame: &mut Frame, app: &App) -> Option<SetCursorStyle> {
+    draw_with(frame, app, &app.status_view())
+}
+
+/// [`draw`] with the status line the caller already built, so the loop builds
+/// it once per frame.
+pub fn draw_with(frame: &mut Frame, app: &App, status: &StatusView) -> Option<SetCursorStyle> {
     let area = frame.area();
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
-    frame.render_widget(TerminalPane { app }, chunks[0]);
+    let help = app.show_help();
+    let modal = if help { None } else { app.modal_body() };
+    let mut host = None;
     frame.render_widget(
-        Paragraph::new(status_line(&app.status_view(), chunks[1].width)),
+        TerminalPane {
+            app,
+            overlay: help || modal.is_some(),
+            host: &mut host,
+        },
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(status_line(status, chunks[1].width)),
         chunks[1],
     );
-    if app.show_help() {
+    if help {
         draw_help(frame, app.help_scroll(), app.palette());
-    } else if let Some(body) = app.modal_body() {
-        draw_modal(frame, &body, app.palette());
+    } else if let Some(body) = &modal {
+        draw_modal(frame, body, app.palette());
     }
+    let HostCursor { position, style } = host?;
+    frame.set_cursor_position(position);
+    Some(style)
+}
+
+/// The host terminal's cursor: where it goes and how it looks.
+struct HostCursor {
+    position: Position,
+    style: SetCursorStyle,
+}
+
+/// How the cursor is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorMode {
+    /// Not at all: switched off by the device, or scrolled back.
+    Hidden,
+    /// In the cell: reversed (or in the cursor color the device set), or
+    /// underlined.
+    Drawn,
+    /// By the host terminal's own cursor, which draws underline and beam
+    /// shapes and blinks by itself.
+    Host(SetCursorStyle),
+}
+
+/// Decides how the cursor is shown. `overlay` is true while the help or a
+/// dialog covers the pane: the host cursor is left hidden then, so it does
+/// not show on top of the box, and the cell is drawn instead. A steady block
+/// is always a drawn cell, in the theme's cursor color; a blinking block
+/// takes the host cursor, unless the device set a cursor color the host
+/// could not show.
+fn cursor_mode(snap: &ScreenSnapshot, overlay: bool) -> CursorMode {
+    if snap.display_offset != 0 || !snap.cursor.visible {
+        return CursorMode::Hidden;
+    }
+    let blinking = snap.cursor.blinking;
+    let host = match snap.cursor.shape {
+        CursorKind::Block if blinking && snap.cursor_color.is_none() => {
+            SetCursorStyle::BlinkingBlock
+        }
+        CursorKind::Block => return CursorMode::Drawn,
+        CursorKind::Underline if blinking => SetCursorStyle::BlinkingUnderScore,
+        CursorKind::Underline => SetCursorStyle::SteadyUnderScore,
+        CursorKind::Beam if blinking => SetCursorStyle::BlinkingBar,
+        CursorKind::Beam => SetCursorStyle::SteadyBar,
+    };
+    if overlay {
+        CursorMode::Drawn
+    } else {
+        CursorMode::Host(host)
+    }
+}
+
+/// Where the host cursor goes in the pane `area`, if the cursor is inside it.
+fn host_position(snap: &ScreenSnapshot, area: Rect) -> Option<Position> {
+    let row = line_to_viewport(snap.cursor.line, snap.rows, snap.display_offset)?;
+    if row >= area.height as usize || snap.cursor.column >= area.width as usize {
+        return None;
+    }
+    Some(Position::new(
+        area.x + snap.cursor.column as u16,
+        area.y + row as u16,
+    ))
 }
 
 struct TerminalPane<'a> {
     app: &'a App,
+    /// The help or a dialog covers the pane.
+    overlay: bool,
+    /// Set to the host cursor when the cursor is shown that way.
+    host: &'a mut Option<HostCursor>,
 }
 
 impl Widget for TerminalPane<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let palette = self.app.palette().clone();
-        let bg = palette.background;
-        let fg = palette.foreground;
-        buf.set_style(
-            area,
-            Style::default()
-                .fg(Color::Rgb(fg.r, fg.g, fg.b))
-                .bg(Color::Rgb(bg.r, bg.g, bg.b)),
-        );
-        let snap = self.app.snapshot();
-        let rows = (area.height as usize).min(snap.rows);
-        let cols = (area.width as usize).min(snap.columns);
-        for row in 0..rows {
-            let mut col = 0;
-            while col < cols {
-                let cell = &snap.cells[row * snap.columns + col];
-                if cell.width == 0 {
-                    col += 1;
-                    continue;
-                }
-                let width = (cell.width as usize).max(1);
-                let style = cell_style(cell, &snap, row, col, &palette);
-                let text = if cell.text.is_empty() {
-                    " "
-                } else {
-                    cell.text.as_str()
-                };
-                put_cell(
-                    buf,
-                    area.x + col as u16,
-                    area.y + row as u16,
-                    text,
-                    width,
-                    style,
-                );
-                col += width;
+        let Self { app, overlay, host } = self;
+        app.with_snapshot(|snap| render_pane(snap, app.palette(), overlay, area, buf, host));
+    }
+}
+
+fn render_pane(
+    snap: &ScreenSnapshot,
+    theme: &TerminalPalette,
+    overlay: bool,
+    area: Rect,
+    buf: &mut Buffer,
+    host: &mut Option<HostCursor>,
+) {
+    let mode = cursor_mode(snap, overlay);
+    if let CursorMode::Host(style) = mode {
+        *host = host_position(snap, area).map(|position| HostCursor { position, style });
+    }
+    let palette = effective_palette(theme, snap);
+    let bg = palette.background;
+    let fg = palette.foreground;
+    buf.set_style(
+        area,
+        Style::default()
+            .fg(Color::Rgb(fg.r, fg.g, fg.b))
+            .bg(Color::Rgb(bg.r, bg.g, bg.b)),
+    );
+    let rows = (area.height as usize).min(snap.rows);
+    let cols = (area.width as usize).min(snap.columns);
+    for row in 0..rows {
+        let mut col = 0;
+        while col < cols {
+            let cell = &snap.cells[row * snap.columns + col];
+            if cell.width == 0 {
+                col += 1;
+                continue;
             }
+            let width = (cell.width as usize).max(1);
+            let style = cell_style(cell, snap, row, col, &palette, mode);
+            let text = if cell.text.is_empty() {
+                " "
+            } else {
+                cell.text.as_str()
+            };
+            put_cell(
+                buf,
+                area.x + col as u16,
+                area.y + row as u16,
+                text,
+                width,
+                style,
+            );
+            col += width;
         }
     }
 }
@@ -107,12 +209,31 @@ fn put_cell(buf: &mut Buffer, x: u16, y: u16, text: &str, width: usize, style: S
     }
 }
 
+/// The theme with the default colors the device set itself (OSC 10, 11, 12)
+/// in place of the theme's own.
+fn effective_palette(theme: &TerminalPalette, snap: &ScreenSnapshot) -> TerminalPalette {
+    let mut palette = theme.clone();
+    if let Some(foreground) = snap.default_fg {
+        palette.foreground = foreground;
+    }
+    if let Some(background) = snap.default_bg {
+        palette.background = background;
+    }
+    if let Some(cursor) = snap.cursor_color {
+        palette.cursor = cursor;
+    }
+    palette
+}
+
+/// The style of one grid cell. `palette` is [`effective_palette`]; the cursor
+/// shows in the cell only when `mode` is [`CursorMode::Drawn`].
 fn cell_style(
     cell: &ScreenCell,
     snap: &ScreenSnapshot,
     row: usize,
     col: usize,
     palette: &TerminalPalette,
+    mode: CursorMode,
 ) -> Style {
     let mut fg = resolve(&cell.fg, palette, &snap.color_overrides);
     let mut bg = resolve(&cell.bg, palette, &snap.color_overrides);
@@ -121,27 +242,47 @@ fn cell_style(
     }
     if cell.selected {
         bg = palette.selection;
+    } else {
+        match cell.highlight {
+            Highlight::None => {}
+            Highlight::Match => bg = blend(bg, palette.selection),
+            Highlight::Current => bg = palette.selection,
+        }
     }
-    let mut style = Style::default()
-        .fg(Color::Rgb(fg.r, fg.g, fg.b))
-        .bg(Color::Rgb(bg.r, bg.g, bg.b));
-    if cell.flags.bold {
-        style = style.add_modifier(Modifier::BOLD);
+    let mut style = Style::default().fg(rgb_color(fg)).bg(rgb_color(bg));
+    for (on, modifier) in [
+        (cell.flags.bold, Modifier::BOLD),
+        (cell.flags.dim, Modifier::DIM),
+        (cell.flags.italic, Modifier::ITALIC),
+        (cell.flags.underline, Modifier::UNDERLINED),
+        (cell.flags.strike, Modifier::CROSSED_OUT),
+    ] {
+        if on {
+            style = style.add_modifier(modifier);
+        }
     }
-    if cell.flags.italic {
-        style = style.add_modifier(Modifier::ITALIC);
-    }
-    if cell.flags.underline {
-        style = style.add_modifier(Modifier::UNDERLINED);
-    }
-    if snap.display_offset == 0 && snap.cursor.visible {
+    if mode == CursorMode::Drawn {
         let on_row = line_to_viewport(snap.cursor.line, snap.rows, snap.display_offset);
         let width = (cell.width as usize).max(1);
         if on_row == Some(row) && (col..col + width).contains(&snap.cursor.column) {
-            style = style.add_modifier(Modifier::REVERSED);
+            style = cursor_style(style, snap, bg);
         }
     }
     style
+}
+
+/// The cell under the cursor when the host cursor is not used. A block is
+/// the cell reversed, or the cursor color the device set with the text in
+/// the cell's background. A beam cannot be drawn inside one cell, so it is an
+/// underline like the underline shape.
+fn cursor_style(style: Style, snap: &ScreenSnapshot, cell_bg: Rgb) -> Style {
+    match snap.cursor.shape {
+        CursorKind::Block => match snap.cursor_color {
+            Some(color) => style.fg(rgb_color(cell_bg)).bg(rgb_color(color)),
+            None => style.add_modifier(Modifier::REVERSED),
+        },
+        CursorKind::Underline | CursorKind::Beam => style.add_modifier(Modifier::UNDERLINED),
+    }
 }
 
 fn resolve(color: &CellColor, palette: &TerminalPalette, overrides: &[Option<Rgb>]) -> Rgb {
@@ -216,6 +357,16 @@ fn indexed(index: u8, palette: &TerminalPalette) -> Rgb {
 
 fn rgb_color(rgb: Rgb) -> Color {
     Color::Rgb(rgb.r, rgb.g, rgb.b)
+}
+
+/// Halfway between two colors.
+fn blend(a: Rgb, b: Rgb) -> Rgb {
+    let mid = |a: u8, b: u8| ((a as u16 + b as u16) / 2) as u8;
+    Rgb {
+        r: mid(a.r, b.r),
+        g: mid(a.g, b.g),
+        b: mid(a.b, b.b),
+    }
 }
 
 /// The boxes are drawn in the theme's default colors, so they stay readable
@@ -297,7 +448,7 @@ fn fit_tail(text: &str, width: usize) -> String {
 /// line count plus border, both clamped to the area. The second value is how
 /// many help lines are visible.
 pub fn help_geometry(area: Rect) -> (Rect, usize) {
-    let text = Text::from(HELP);
+    let text = Text::from(HELP.as_str());
     let width = text.lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4;
     let height = text.lines.len() as u16 + 2;
     let rect = centered(area, width, height);
@@ -314,7 +465,7 @@ fn draw_help(frame: &mut Frame, scroll: usize, palette: &TerminalPalette) {
     let (area, _) = help_geometry(frame.area());
     let scroll = scroll.min(help_max_scroll(frame.area())) as u16;
     frame.render_widget(Clear, area);
-    let paragraph = Paragraph::new(HELP)
+    let paragraph = Paragraph::new(HELP.as_str())
         .block(
             Block::bordered()
                 .title("Help")
@@ -342,6 +493,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use rs_term_core::default_palette;
+    use rs_term_core::{CellFlags, ScreenCursor};
 
     fn rows(buffer: &Buffer) -> Vec<String> {
         (0..buffer.area.height)
@@ -383,8 +535,8 @@ mod tests {
     }
 
     #[test]
-    fn help_shows_every_line_at_80x24() {
-        let screen = render_help(80, 24, 0);
+    fn help_shows_every_line_on_a_tall_screen() {
+        let screen = render_help(80, 40, 0);
         for line in HELP.lines().filter(|line| !line.trim().is_empty()) {
             assert!(
                 screen.iter().any(|row| row.contains(line.trim_end())),
@@ -403,7 +555,7 @@ mod tests {
         assert!(!top.iter().any(|row| row.contains("Esc closes")));
         let bottom = render_help(80, 10, max + 5);
         assert!(bottom.iter().any(|row| row.contains("Esc closes")));
-        assert_eq!(help_max_scroll(Rect::new(0, 0, 80, 24)), 0);
+        assert_eq!(help_max_scroll(Rect::new(0, 0, 80, 40)), 0);
     }
 
     #[test]
@@ -509,5 +661,250 @@ mod tests {
                 assert_eq!(ch.width(), ch.width_cjk(), "{ch:?} in {row:?}");
             }
         }
+    }
+
+    fn plain_cell(text: &str) -> ScreenCell {
+        ScreenCell {
+            text: text.into(),
+            width: 1,
+            fg: CellColor::Named(AnsiName::Foreground),
+            bg: CellColor::Named(AnsiName::Background),
+            flags: CellFlags::default(),
+            selected: false,
+            highlight: Highlight::None,
+        }
+    }
+
+    /// A one-row, two-column grid with the cursor on column 0.
+    fn snapshot(cursor: ScreenCursor) -> ScreenSnapshot {
+        ScreenSnapshot {
+            columns: 2,
+            rows: 1,
+            display_offset: 0,
+            cells: vec![plain_cell("a"), plain_cell("b")],
+            color_overrides: Vec::new(),
+            default_fg: None,
+            default_bg: None,
+            cursor_color: None,
+            cursor,
+        }
+    }
+
+    fn cursor(shape: CursorKind) -> ScreenCursor {
+        ScreenCursor {
+            line: 0,
+            column: 0,
+            visible: true,
+            shape,
+            blinking: false,
+        }
+    }
+
+    fn style_at(snap: &ScreenSnapshot, col: usize) -> Style {
+        let palette = effective_palette(&default_palette(), snap);
+        // As under a dialog: the cursor is drawn in its cell, never by the host.
+        cell_style(
+            &snap.cells[col],
+            snap,
+            0,
+            col,
+            &palette,
+            cursor_mode(snap, true),
+        )
+    }
+
+    #[test]
+    fn a_match_is_halfway_to_the_selection_color_and_the_current_one_is_the_selection() {
+        let theme = default_palette();
+        let mut snap = snapshot(ScreenCursor {
+            visible: false,
+            ..cursor(CursorKind::Block)
+        });
+        snap.cells[0].highlight = Highlight::Current;
+        snap.cells[1].highlight = Highlight::Match;
+        assert_eq!(style_at(&snap, 0).bg, Some(rgb_color(theme.selection)));
+        let blended = style_at(&snap, 1).bg;
+        assert_eq!(
+            blended,
+            Some(rgb_color(blend(theme.background, theme.selection)))
+        );
+        assert_ne!(blended, Some(rgb_color(theme.selection)));
+        assert_ne!(blended, Some(rgb_color(theme.background)));
+        // A selection wins over a match.
+        snap.cells[1].selected = true;
+        assert_eq!(style_at(&snap, 1).bg, Some(rgb_color(theme.selection)));
+    }
+
+    #[test]
+    fn the_pane_paints_the_highlighted_cells_only() {
+        let theme = default_palette();
+        let mut snap = snapshot(ScreenCursor {
+            visible: false,
+            ..cursor(CursorKind::Block)
+        });
+        snap.cells[1].highlight = Highlight::Current;
+        let area = Rect::new(0, 0, 2, 1);
+        let mut buf = Buffer::empty(area);
+        render_pane(&snap, &theme, false, area, &mut buf, &mut None);
+        assert_eq!(buf[(0, 0)].style().bg, Some(rgb_color(theme.background)));
+        assert_eq!(buf[(1, 0)].style().bg, Some(rgb_color(theme.selection)));
+        assert_eq!(buf[(1, 0)].symbol(), "b");
+    }
+
+    #[test]
+    fn dim_and_strike_become_modifiers() {
+        let mut snap = snapshot(ScreenCursor {
+            visible: false,
+            ..cursor(CursorKind::Block)
+        });
+        snap.cells[0].flags.dim = true;
+        snap.cells[1].flags.strike = true;
+        assert_eq!(style_at(&snap, 0).add_modifier, Modifier::DIM);
+        assert_eq!(style_at(&snap, 1).add_modifier, Modifier::CROSSED_OUT);
+    }
+
+    #[test]
+    fn the_default_colors_the_device_set_replace_the_themes() {
+        let theme = default_palette();
+        let fg = Rgb { r: 1, g: 2, b: 3 };
+        let bg = Rgb { r: 4, g: 5, b: 6 };
+        let mut snap = snapshot(ScreenCursor {
+            visible: false,
+            ..cursor(CursorKind::Block)
+        });
+        let themed = style_at(&snap, 1);
+        assert_eq!(themed.fg, Some(rgb_color(theme.foreground)));
+        assert_eq!(themed.bg, Some(rgb_color(theme.background)));
+        snap.default_fg = Some(fg);
+        snap.default_bg = Some(bg);
+        let set = style_at(&snap, 1);
+        assert_eq!(set.fg, Some(rgb_color(fg)));
+        assert_eq!(set.bg, Some(rgb_color(bg)));
+        let palette = effective_palette(&theme, &snap);
+        assert_eq!((palette.foreground, palette.background), (fg, bg));
+        assert_eq!(palette.ansi, theme.ansi);
+    }
+
+    #[test]
+    fn the_cursor_shape_decides_how_its_cell_is_drawn() {
+        let block = style_at(&snapshot(cursor(CursorKind::Block)), 0);
+        assert_eq!(block.add_modifier, Modifier::REVERSED);
+        for shape in [CursorKind::Underline, CursorKind::Beam] {
+            let style = style_at(&snapshot(cursor(shape)), 0);
+            assert_eq!(style.add_modifier, Modifier::UNDERLINED, "{shape:?}");
+        }
+        // Only the cursor cell changes.
+        let other = style_at(&snapshot(cursor(CursorKind::Underline)), 1);
+        assert_eq!(other.add_modifier, Modifier::empty());
+    }
+
+    #[test]
+    fn a_block_cursor_takes_the_color_the_device_set() {
+        let color = Rgb {
+            r: 200,
+            g: 10,
+            b: 20,
+        };
+        let mut snap = snapshot(cursor(CursorKind::Block));
+        snap.cursor_color = Some(color);
+        let style = style_at(&snap, 0);
+        assert_eq!(style.bg, Some(rgb_color(color)));
+        assert_eq!(style.fg, Some(rgb_color(default_palette().background)));
+        assert_eq!(style.add_modifier, Modifier::empty());
+    }
+
+    #[test]
+    fn the_cursor_is_hidden_when_scrolled_back_or_switched_off() {
+        let mut snap = snapshot(cursor(CursorKind::Underline));
+        snap.display_offset = 3;
+        assert_eq!(style_at(&snap, 0).add_modifier, Modifier::empty());
+        snap.display_offset = 0;
+        snap.cursor.visible = false;
+        assert_eq!(style_at(&snap, 0).add_modifier, Modifier::empty());
+    }
+
+    fn blinking(shape: CursorKind) -> ScreenCursor {
+        ScreenCursor {
+            blinking: true,
+            ..cursor(shape)
+        }
+    }
+
+    #[test]
+    fn underline_and_beam_use_the_host_cursor_with_their_own_style() {
+        let want = [
+            (
+                cursor(CursorKind::Underline),
+                SetCursorStyle::SteadyUnderScore,
+            ),
+            (
+                blinking(CursorKind::Underline),
+                SetCursorStyle::BlinkingUnderScore,
+            ),
+            (cursor(CursorKind::Beam), SetCursorStyle::SteadyBar),
+            (blinking(CursorKind::Beam), SetCursorStyle::BlinkingBar),
+        ];
+        for (cursor, style) in want {
+            let snap = snapshot(cursor);
+            assert_eq!(
+                cursor_mode(&snap, false),
+                CursorMode::Host(style),
+                "{cursor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_steady_block_is_drawn_and_a_blinking_one_uses_the_host_unless_colored() {
+        let snap = snapshot(cursor(CursorKind::Block));
+        assert_eq!(cursor_mode(&snap, false), CursorMode::Drawn);
+        let mut snap = snapshot(blinking(CursorKind::Block));
+        assert_eq!(
+            cursor_mode(&snap, false),
+            CursorMode::Host(SetCursorStyle::BlinkingBlock)
+        );
+        snap.cursor_color = Some(Rgb { r: 1, g: 2, b: 3 });
+        assert_eq!(cursor_mode(&snap, false), CursorMode::Drawn);
+    }
+
+    #[test]
+    fn the_host_cursor_stays_hidden_when_scrolled_back_or_switched_off() {
+        let mut snap = snapshot(cursor(CursorKind::Beam));
+        snap.display_offset = 2;
+        assert_eq!(cursor_mode(&snap, false), CursorMode::Hidden);
+        snap.display_offset = 0;
+        snap.cursor.visible = false;
+        assert_eq!(cursor_mode(&snap, false), CursorMode::Hidden);
+    }
+
+    #[test]
+    fn an_overlay_gets_a_drawn_cursor_instead_of_the_host_one() {
+        for shape in [CursorKind::Underline, CursorKind::Beam] {
+            let snap = snapshot(blinking(shape));
+            assert_eq!(cursor_mode(&snap, true), CursorMode::Drawn, "{shape:?}");
+        }
+        let snap = snapshot(blinking(CursorKind::Block));
+        assert_eq!(cursor_mode(&snap, true), CursorMode::Drawn);
+    }
+
+    #[test]
+    fn a_host_cursor_leaves_its_cell_undrawn() {
+        let snap = snapshot(cursor(CursorKind::Underline));
+        let palette = effective_palette(&default_palette(), &snap);
+        let mode = cursor_mode(&snap, false);
+        let style = cell_style(&snap.cells[0], &snap, 0, 0, &palette, mode);
+        assert_eq!(style.add_modifier, Modifier::empty());
+    }
+
+    #[test]
+    fn the_host_cursor_goes_to_the_cursor_cell_inside_the_pane() {
+        let mut snap = snapshot(cursor(CursorKind::Beam));
+        snap.cursor.column = 1;
+        let area = Rect::new(3, 2, 2, 1);
+        assert_eq!(host_position(&snap, area), Some(Position::new(4, 2)));
+        // A pane too small for the cursor leaves it hidden.
+        assert_eq!(host_position(&snap, Rect::new(3, 2, 1, 1)), None);
+        snap.cursor.line = 1;
+        assert_eq!(host_position(&snap, area), None);
     }
 }

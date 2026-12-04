@@ -25,10 +25,20 @@ pub enum PortError {
 pub enum SessionError {
     NotOpen,
     Port(PortError),
-    Unmappable { ch: char },
+    Unmappable {
+        ch: char,
+    },
     Busy,
-    TooLarge { bytes: usize, limit: usize },
-    NoControlCode { ch: char },
+    TooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    NoControlCode {
+        ch: char,
+    },
+    /// A file transfer owns the port's transmit side, or what was queued
+    /// earlier has not gone out yet.
+    LineBusy,
 }
 
 /// Failure of a log command.
@@ -87,6 +97,10 @@ impl fmt::Display for SessionError {
             SessionError::NoControlCode { ch } => {
                 write!(f, "No control code for Ctrl+{ch}; not sent")
             }
+            SessionError::LineBusy => write!(
+                f,
+                "The line is busy (a file transfer or an earlier send is still going); not sent"
+            ),
         }
     }
 }

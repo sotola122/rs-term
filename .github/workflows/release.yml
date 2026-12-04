@@ -14,8 +14,11 @@ env:
 jobs:
   # Packaging waits for the same gate as CI: no release from a red tree (N22).
   test:
-    name: fmt, clippy, test
-    runs-on: windows-latest
+    name: fmt, clippy, test (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
