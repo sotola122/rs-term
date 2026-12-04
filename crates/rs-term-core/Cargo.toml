@@ -15,7 +15,7 @@ futures-channel.workspace = true
 serde.workspace = true
 serialport.workspace = true
 toml.workspace = true
-toml_edit = "0.22"
+toml_edit = "0.25"
 unicode-width = "0.2"
 
 [features]
